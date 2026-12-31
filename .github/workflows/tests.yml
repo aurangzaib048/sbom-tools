@@ -61,11 +61,13 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      # `tool` is every tool the go.mod pins.
+      # `tool` is every tool the go.mod pins. osv-scanner can require a newer Go
+      # than the root module, and setup-go sets GOTOOLCHAIN=local, which would
+      # refuse it.
       - run: |
           mkdir dist
           go build -o dist/ tool
-          go build -C tools/osv-scanner -o "$PWD/dist/" tool
+          GOTOOLCHAIN=auto go build -C tools/osv-scanner -o "$PWD/dist/" tool
           go build -o dist/cdxgen-launcher-linux-amd64 ./cmd/cdxgen
           mv dist/syft dist/syft-linux-amd64
       - run: cargo build --locked --package cargo-cyclonedx --bin cargo-cyclonedx
