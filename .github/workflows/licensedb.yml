@@ -36,6 +36,8 @@ on:
 permissions:
   contents: read
 
+# The jobs here restore no Actions cache, for the reason build.yml gives: what
+# they run ends in a published file.
 jobs:
   # Offline: the generator's version lists against sbomify-action's lifecycle
   # table, and the PURL keys the action looks packages up by.
@@ -46,8 +48,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: true
-          cache-dependency-glob: licensedb/uv.lock
+          enable-cache: false
       - run: uv run --locked --project licensedb pytest licensedb
 
   # The matrix is derived from the generator's own configuration rather than
@@ -77,8 +78,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: true
-          cache-dependency-glob: licensedb/uv.lock
+          enable-cache: false
 
       - name: Resolve matrix
         id: resolve
@@ -121,8 +121,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: true
-          cache-dependency-glob: licensedb/uv.lock
+          enable-cache: false
 
       - name: Generate
         env:

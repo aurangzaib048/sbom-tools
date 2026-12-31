@@ -121,3 +121,19 @@ def test_every_other_job_that_can_publish_waits_for_its_guard(workflow, guard):
         assert guard in needs(job), f"{name} can publish without the guard"
         # A status function would run the job although the guard refused.
         assert "always()" not in job.get("if", "") and "cancelled()" not in job.get("if", ""), name
+
+
+def restores_a_cache(step: dict) -> bool:
+    """Whether a step unpacks an Actions cache entry. The setup actions do by default."""
+    action, options = step.get("uses", "").split("@")[0], step.get("with", {})
+    if action.startswith("actions/cache"):
+        return True
+    return (action == "actions/setup-go" and options.get("cache") is not False) or (
+        action == "astral-sh/setup-uv" and options.get("enable-cache") is not False
+    )
+
+
+@pytest.mark.parametrize("workflow", ["build.yml", "sboms.yml", "licensedb.yml"])
+def test_nothing_published_is_built_from_a_restored_cache(workflow):
+    restoring = [name for name, job in jobs(workflow).items() if any(map(restores_a_cache, job["steps"]))]
+    assert not restoring
