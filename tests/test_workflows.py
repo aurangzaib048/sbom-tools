@@ -234,8 +234,18 @@ def test_every_other_job_that_can_publish_waits_for_its_guard(workflow, guard):
     assert writers
     for name, job in writers.items():
         assert guard in needs(job), f"{name} can publish without the guard"
-        # A status function would run the job although the guard refused.
-        assert "always()" not in job.get("if", "") and "cancelled()" not in job.get("if", ""), name
+        # A status function runs the job whatever the guard said, so it has to ask.
+        if "always()" in job.get("if", "") or "cancelled()" in job.get("if", ""):
+            assert f"&& needs.{guard}.result == 'success'" in job["if"], name
+
+
+def test_the_job_that_reads_packages_cannot_publish_and_the_one_that_can_signs():
+    licensedb = jobs("licensedb.yml")
+    assert "licensedb/generate.py" in str(licensedb["generate"]["steps"])
+    assert "write" not in licensedb["generate"].get("permissions", {}).values()
+    # Nothing but these, so no code of the repository or of a package runs here.
+    steps = [s.get("uses", "").split("@")[0] or s["run"].split(' "')[0] for s in licensedb["publish"]["steps"]]
+    assert steps == ["actions/download-artifact", "actions/attest-build-provenance", "gh release upload"]
 
 
 # Stands in for gh: hands out one archive for every asset, and refuses to verify

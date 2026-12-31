@@ -225,7 +225,9 @@ limits on size; an index that cannot be read, and an empty result, are always
 refused.
 
 A refused database is missing from a new release rather than wrong in it, so
-check for red jobs after publishing one.
+check for red jobs after publishing one. The others are signed and uploaded
+together, once the slowest of them is done. To check one that was downloaded,
+run `gh attestation verify alpine-3.20.json.gz --repo sbomify/sbom-tools`.
 
 ```console
 $ uv run --project licensedb licensedb/generate.py --distro alpine --version 3.20 --output alpine-3.20.json.gz
