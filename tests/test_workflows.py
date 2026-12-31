@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -185,6 +186,95 @@ def test_every_other_job_that_can_publish_waits_for_its_guard(workflow, guard):
         assert guard in needs(job), f"{name} can publish without the guard"
         # A status function would run the job although the guard refused.
         assert "always()" not in job.get("if", "") and "cancelled()" not in job.get("if", ""), name
+
+
+# Stands in for gh: hands out one archive for every asset, and refuses to verify
+# the asset named in REFUSED. The syft inside notes that it was started.
+FAKE_GH = """#!/bin/bash
+echo "$*" >> gh.log
+case "$1 $2" in
+  "release download") cp archive.tar.gz "${7:-unnamed}" ;;
+  "attestation verify") [ "$3" != "$REFUSED" ] ;;
+  *) exit 1 ;;
+esac
+"""
+
+
+def run_step(step: dict, context: dict[str, str], cwd: Path, **env: str) -> subprocess.CompletedProcess:
+    """Run a step's shell with its env filled in from `context`, as Actions does."""
+
+    def filled(value: str) -> str:
+        return re.sub(r"\$\{\{ (.+?) \}\}", lambda found: context[found[1]], value)
+
+    given = {name: filled(value) for name, value in step.get("env", {}).items() if name not in env}
+    return subprocess.run(
+        ["bash", "-e", "-c", filled(step["run"])],
+        cwd=cwd,
+        env={"PATH": f"{cwd}:{os.environ['PATH']}", **given, **env},
+        capture_output=True,
+        text=True,
+    )
+
+
+def describe_bundle(cwd: Path, tag: str, refused: str = "") -> tuple[bool, list[str], bool]:
+    """Run the step that unpacks a bundle: whether it passed, what gh was asked, whether anything ran."""
+    (cwd / "gh").write_text(FAKE_GH)
+    (cwd / "gh").chmod(0o755)
+    (cwd / "bin").mkdir()
+    (cwd / "bin" / "syft").write_text("#!/bin/bash\ntouch started\n")
+    (cwd / "bin" / "syft").chmod(0o755)
+    with tarfile.open(cwd / "archive.tar.gz", "w:gz") as tar:
+        tar.add(cwd / "bin", "bin")
+
+    steps = jobs("sboms.yml")["bundles"]["steps"]
+    output = cwd / "output"
+    settings = {"STAGING_PRODUCT_ID": "s", "PROD_PRODUCT_ID": "p", "GITHUB_OUTPUT": str(output)}
+    cfg = run_step(next(s for s in steps if s.get("id") == "cfg"), {}, cwd, TAG=tag, HEAD_SHA="c" * 40, **settings)
+    assert cfg.returncode == 0, cfg.stderr
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    context = {f"steps.cfg.outputs.{name}": value for name, value in outputs.items()}
+    context |= {"matrix.bundle": "go", "needs.reviewed.outputs.sha": "c" * 40, "secrets.GITHUB_TOKEN": "t"}
+    result = run_step(
+        next(s for s in steps if "syft scan" in s.get("run", "")),
+        context,
+        cwd,
+        GITHUB_REPOSITORY="o/r",
+        GITHUB_SERVER_URL="https://github.example",
+        REFUSED=refused,
+    )
+    unpacked = (cwd / "started").exists() or (cwd / "unpacked").exists() or (cwd / "scanner").exists()
+    return result.returncode == 0, (cwd / "gh.log").read_text().splitlines(), unpacked
+
+
+@pytest.mark.parametrize("tag, signer", [
+    # The commit is checked too for a release, whose tag may have been moved.
+    ("v1", "refs/tags/v1 --source-digest " + "c" * 40),
+    ("", "refs/heads/master"),
+])
+def test_a_published_bundle_is_verified_before_it_is_unpacked(tmp_path, tag, signer):
+    passed, asked, unpacked = describe_bundle(tmp_path, tag)
+    assert passed and unpacked
+    for asset in ("go-linux-amd64.tar.gz", "syft-linux-amd64.tar.gz"):
+        verified = (
+            f"attestation verify {asset} --repo o/r"
+            f" --cert-identity https://github.example/o/r/.github/workflows/build.yml@{signer}"
+        )
+        download = f"release download {tag or 'rolling'} --repo o/r --pattern {asset} --dir . --clobber"
+        assert asked.index(verified) == asked.index(download) + 1
+
+
+@pytest.mark.parametrize("refused", ["go-linux-amd64.tar.gz", "syft-linux-amd64.tar.gz"])
+def test_a_bundle_nobody_vouches_for_is_not_unpacked(tmp_path, refused):
+    passed, _, unpacked = describe_bundle(tmp_path, "v1", refused)
+    assert not passed and not unpacked
+
+
+def test_a_tag_name_is_not_read_as_shell(tmp_path):
+    tag = 'v1";touch${IFS}owned;"'
+    _, asked, _ = describe_bundle(tmp_path, tag)
+    assert not (tmp_path / "owned").exists()
+    assert asked[0].startswith(f"release download {tag} --repo ")
 
 
 def restores_a_cache(step: dict) -> bool:

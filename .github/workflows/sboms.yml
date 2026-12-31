@@ -340,6 +340,7 @@ jobs:
             {
               echo "is_prod=true"
               echo "release=${TAG}"
+              echo "built_on=refs/tags/${TAG}"
               echo "version=${TAG#v}"
               echo "api_base_url=https://app.sbomify.com"
               echo "oidc_audience=sbomify.com"
@@ -348,6 +349,7 @@ jobs:
             {
               echo "is_prod=false"
               echo "release=rolling"
+              echo "built_on=refs/heads/master"
               echo "version=${HEAD_SHA:0:7}"
               echo "api_base_url=https://stage.sbomify.com"
               echo "oidc_audience=stage.sbomify.com"
@@ -365,25 +367,41 @@ jobs:
       # amd64 only. The two architectures hold the same tools at the same
       # versions and differ in machine code, which an SBOM does not describe --
       # two documents would differ only in their file hashes.
+      #
+      # Nothing is unpacked before build.yml is known to have built it: the
+      # scanner runs in a job that can sign as this repository, and what it
+      # finds is signed below. The signature has to name the ref it was built
+      # on: the release tag, or master for rolling. A tag can move, so for a
+      # release it has to name the commit settled above as well.
+      #
+      # gh finds the signature by the digest of the file it was given. The copy
+      # on the release would not do for rolling, where a newer build can replace
+      # the archive and its signature between two downloads.
       - name: Unpack the published bundle and describe it with its own syft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUNDLE: ${{ matrix.bundle }}
+          RELEASE: ${{ steps.cfg.outputs.release }}
+          BUILT_ON: ${{ steps.cfg.outputs.built_on }}
+          COMMIT: ${{ needs.reviewed.outputs.sha }}
         run: |
           set -euo pipefail
-          ASSET="${{ matrix.bundle }}-linux-amd64.tar.gz"
-          gh release download "${{ steps.cfg.outputs.release }}" --repo "$GITHUB_REPOSITORY" \
-            --pattern "$ASSET" --dir . --clobber
+          set -- --cert-identity "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/build.yml@$BUILT_ON"
+          if [ "$BUILT_ON" != "refs/heads/master" ]; then set -- "$@" --source-digest "$COMMIT"; fi
+          # The second is the scanner, from the bundle whose whole purpose is
+          # to carry it.
+          for ASSET in "$BUNDLE-linux-amd64.tar.gz" syft-linux-amd64.tar.gz; do
+            gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$ASSET" --dir . --clobber
+            gh attestation verify "$ASSET" --repo "$GITHUB_REPOSITORY" "$@"
+          done
           PREFIX="$PWD/unpacked"
-          mkdir -p "$PREFIX"
-          tar xzf "$ASSET" -C "$PREFIX"
-          # The scanner, from the bundle whose whole purpose is to carry it.
-          gh release download "${{ steps.cfg.outputs.release }}" --repo "$GITHUB_REPOSITORY" \
-            --pattern "syft-linux-amd64.tar.gz" --dir . --clobber
-          mkdir -p scanner
+          mkdir -p "$PREFIX" scanner
+          tar xzf "$BUNDLE-linux-amd64.tar.gz" -C "$PREFIX"
           tar xzf syft-linux-amd64.tar.gz -C scanner
           ./scanner/bin/syft scan "dir:$PREFIX" \
-            -o "cyclonedx-json=$PWD/bundle-${{ matrix.bundle }}.cdx.json" \
-            --source-name "sbom-tools-${{ matrix.bundle }}"
+            -o "cyclonedx-json=$PWD/bundle-$BUNDLE.cdx.json" \
+            --source-name "sbom-tools-$BUNDLE"
 
       # Libraries linked into a static binary leave nothing on disk for syft
       # to find, so the build records them inside the bundle and they are
