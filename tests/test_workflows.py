@@ -120,6 +120,16 @@ def test_the_other_publishers_accept_reviewed_commits_only(commits, workflow, jo
         assert not guard_accepts(guard, commits, **{variable: refused})
 
 
+@pytest.mark.parametrize("workflow, job", [
+    ("build.yml", "reviewed"), ("sboms.yml", "reviewed"), ("licensedb.yml", "prepare-matrix")
+])
+def test_a_tag_cannot_stand_in_for_master(commits, workflow, job):
+    """git reads `origin/master` as the tag of that name, if there is one."""
+    git(Path(commits["repo"]), "tag", "origin/master", commits["unreviewed"])
+    sha = {"GITHUB_SHA": commits["unreviewed"], "BUILT": commits["unreviewed"]}
+    assert not guard_accepts(jobs(workflow)[job], commits, GITHUB_EVENT_NAME="release", **sha)
+
+
 @pytest.mark.parametrize("workflow, guard", [("sboms.yml", "reviewed"), ("licensedb.yml", "prepare-matrix")])
 def test_every_other_job_that_can_publish_waits_for_its_guard(workflow, guard):
     writers = {n: j for n, j in jobs(workflow).items() if "write" in j.get("permissions", {}).values()}

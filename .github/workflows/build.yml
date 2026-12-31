@@ -52,6 +52,9 @@ jobs:
   # Only what publishes waits for this. The builds still run for a dispatch on
   # a branch, which is how to find out whether it compiles. Who may create or
   # move a tag is for a repository ruleset to say; this does not replace one.
+  #
+  # Here and in the other guards master is spelled out in full, because git
+  # takes `origin/master` for the tag of that name if somebody made one.
   reviewed:
     name: Refuse to publish unreviewed code
     runs-on: ubuntu-latest
@@ -64,7 +67,7 @@ jobs:
             echo "::error::rolling is published from master only, not from $GITHUB_REF" >&2
             exit 1
           fi
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/master; then
             echo "::error::$GITHUB_SHA is not on master, so it is not published" >&2
             exit 1
           fi

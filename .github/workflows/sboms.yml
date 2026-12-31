@@ -125,7 +125,7 @@ jobs:
       - env:
           BUILT: ${{ github.event.workflow_run.head_sha || inputs.tag || github.sha }}
         run: |
-          if ! git merge-base --is-ancestor "$BUILT" origin/master; then
+          if ! git merge-base --is-ancestor "$BUILT" refs/remotes/origin/master; then
             echo "::error::$BUILT is not on master, so nothing is signed for it" >&2
             exit 1
           fi
