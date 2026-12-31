@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import assemble_bundle  # noqa: E402
+import check_digests  # noqa: E402
 
 
 def test_no_override_holds_a_package_below_what_its_dependents_ask_for():
@@ -126,3 +127,21 @@ def test_a_keystore_nothing_was_read_from_stops_the_build(jdk):
     keytool.write_text(FAKE_KEYTOOL.replace("trustedCertEntry", "trusted"))
     with pytest.raises(SystemExit):
         assemble_bundle.remove_trusted_roots("jdk", jdk, ["BB:02"])
+
+
+@pytest.mark.parametrize("unreachable, code", [("arm64", 1), ("nothing", 0)])
+def test_an_update_that_could_not_read_every_asset_fails(monkeypatch, tmp_path, unreachable, code):
+    pins = "\n".join(
+        f'[bundle.b.upstream.t.{arch}]\nurl = "https://x.example/{arch}"\nsha256 = "old-{arch}"'
+        for arch in ("amd64", "arm64")
+    )
+    manifest = tmp_path / "bundles.toml"
+    manifest.write_text(f'[bundle.b.upstream.t]\nversion = "1"\n{pins}\n')
+    monkeypatch.setattr(check_digests, "MANIFEST", manifest)
+    monkeypatch.setattr(check_digests, "PHP_RELEASE", tmp_path / "none")
+    monkeypatch.setattr(check_digests, "digest_of", lambda url, _: None if url.endswith(unreachable) else "new")
+    monkeypatch.setattr(sys, "argv", ["check_digests.py", "--update"])
+    assert check_digests.main() == code
+    # What could be read is written all the same.
+    assert 'sha256 = "new"' in manifest.read_text()
+    assert ('sha256 = "old-arm64"' in manifest.read_text()) is bool(code)
