@@ -7,11 +7,22 @@ Run from the repository root:
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import re
+import sys
+import tarfile
+import zipfile
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
+
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import assemble_bundle  # noqa: E402
 
 
 def test_no_override_holds_a_package_below_what_its_dependents_ask_for():
@@ -24,3 +35,55 @@ def test_no_override_holds_a_package_below_what_its_dependents_ask_for():
     for name, held in json.loads((ROOT / "package.json").read_text())["overrides"].items():
         asked = re.findall(rf'"{re.escape(name)}": "[\^~]?(\d+\.\d+\.\d+)"', lock)
         assert numbers(held) >= max(map(numbers, asked)), name
+
+
+def archive_of(path: Path, *members: tuple[str, bytes, str]) -> Path:
+    """A tar with these members, each a name, its type and where it links to."""
+    with tarfile.open(path, "w:gz") as tar:
+        for name, kind, target in members:
+            entry = tarfile.TarInfo(name)
+            entry.type, entry.linkname, entry.mode = kind, target, 0o755
+            entry.size = 4 if kind == tarfile.REGTYPE else 0
+            tar.addfile(entry, io.BytesIO(b"tool"))
+    return path
+
+
+def test_an_archive_unpacks_with_its_links_and_modes(tmp_path):
+    """The shapes vendors ship: a wrapper directory, a tool, and links to it."""
+    archive = archive_of(
+        tmp_path / "a.tar.gz",
+        ("jdk/bin", tarfile.DIRTYPE, ""),
+        ("jdk/bin/java", tarfile.REGTYPE, ""),
+        ("jdk/legal/java", tarfile.SYMTYPE, "../bin/java"),
+        ("jdk/bin/same", tarfile.LNKTYPE, "jdk/bin/java"),
+    )
+    assemble_bundle.safe_extract(archive, tmp_path / "into")
+    jdk = tmp_path / "into" / "jdk"
+    assert (jdk / "legal" / "java").readlink() == Path("../bin/java")
+    assert (jdk / "bin" / "same").read_bytes() == b"tool"
+    assert (jdk / "bin" / "java").stat().st_mode & 0o777 == 0o755
+
+
+@pytest.mark.parametrize("members", [
+    [("../into-too/tool", tarfile.REGTYPE, "")],
+    # Each link looks harmless until the one before it is on disk.
+    [("a/up", tarfile.SYMTYPE, ".."), ("a/out", tarfile.SYMTYPE, "up/.."), ("a/out/tool", tarfile.REGTYPE, "")],
+    # A hard link names its target from the top of the archive.
+    [("a/tool", tarfile.LNKTYPE, "../outside")],
+])
+def test_an_archive_cannot_reach_outside_its_directory(tmp_path, members):
+    outside = tmp_path / "outside"
+    outside.write_text("mine")
+    archive = archive_of(tmp_path / "a.tar.gz", *members)
+    # Some versions of Python refuse a link and some rewrite it to stay inside.
+    with contextlib.suppress(tarfile.FilterError):
+        assemble_bundle.safe_extract(archive, tmp_path / "into")
+    assert {p.name for p in tmp_path.iterdir()} <= {"a.tar.gz", "into", "outside"}
+    assert outside.stat().st_nlink == 1
+
+
+def test_a_zip_cannot_reach_a_sibling_with_a_longer_name(tmp_path):
+    with zipfile.ZipFile(tmp_path / "a.zip", "w") as zf:
+        zf.writestr("../into-too/tool", "tool")
+    with pytest.raises(SystemExit):
+        assemble_bundle.safe_extract(tmp_path / "a.zip", tmp_path / "into")

@@ -178,8 +178,7 @@ def safe_extract(archive: Path, into: Path) -> None:
         # comes out unrunnable unless the mode is restored from the entry.
         with zipfile.ZipFile(archive) as zf:
             for info in zf.infolist():
-                target = (into / info.filename).resolve()
-                if not str(target).startswith(str(into.resolve())):
+                if not (into / info.filename).resolve().is_relative_to(into.resolve()):
                     die(f"{archive.name}: unsafe entry {info.filename!r}")
             zf.extractall(into)  # noqa: S202 - every member checked above
             for info in zf.infolist():
@@ -188,15 +187,9 @@ def safe_extract(archive: Path, into: Path) -> None:
                     (into / info.filename).chmod(mode & 0o777)
         return
     with tarfile.open(archive) as tar:
-        for member in tar.getmembers():
-            target = (into / member.name).resolve()
-            if not str(target).startswith(str(into.resolve())):
-                die(f"{archive.name}: unsafe entry {member.name!r}")
-            if member.issym() or member.islnk():
-                link = (into / member.name).parent / member.linkname
-                if not str(link.resolve()).startswith(str(into.resolve())):
-                    die(f"{archive.name}: link escapes the bundle: {member.name!r}")
-        tar.extractall(into)  # noqa: S202 - every member checked above
+        # Looks at each member right before it is written, when the links that
+        # came before it are on disk.
+        tar.extractall(into, filter="data")
 
 
 def strip_container(directory: Path) -> None:
