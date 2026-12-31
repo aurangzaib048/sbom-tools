@@ -658,9 +658,9 @@ def find_source_license(packages: list[Dict[str, str]], archive_base: str, distr
             if text:
                 break
 
-    # Nobody else has the file. Rare enough to wait for: 22 of the 38367
-    # sources of Ubuntu 24.04.
-    if not text and not asked and not unreadable:
+    # No .deb gave the file: none has it, or one could not be had. Rare enough
+    # to wait for: none has it in 22 of the 38367 sources of Ubuntu 24.04.
+    if not text and not asked:
         try:
             text = fetch_copyright_http(url, wait=True)
         except SourceError as e:

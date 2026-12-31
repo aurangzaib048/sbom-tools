@@ -460,6 +460,19 @@ def test_a_deb_that_cannot_be_had_counts_only_if_no_other_has_the_file(license_o
     assert generate.UNREADABLE_PACKAGES == ["lib0", "lib1", "lib2"]
 
 
+def test_a_limited_service_is_asked_again_when_a_deb_cannot_be_had(license_of):
+    debs = tuple(f"lib{n}_2_amd64.deb" for n in (2, 1, 0))
+    mirror = Limited(missing=debs)
+    assert license_of(mirror, SIBLINGS) == ("MIT", ["copyright", *debs, "copyright"])
+    assert generate.UNREADABLE_PACKAGES == []
+
+    # That it has no file does not say that the .deb had none.
+    mirror = Limited(missing=("/copyright", *debs))
+    mirror.back_at = generate.time.monotonic() + 10
+    assert license_of(mirror, SIBLINGS) == (None, ["copyright", *debs, "copyright"])
+    assert generate.UNREADABLE_PACKAGES == ["lib0", "lib1", "lib2"]
+
+
 def fake_deb_tools(holders):
     """`ar x`, then `tar` printing the copyright file of the package if it is one of `holders`."""
 
