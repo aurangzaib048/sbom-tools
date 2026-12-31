@@ -23,10 +23,9 @@ import subprocess
 import sys
 import tarfile
 import threading
-import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import license_expression
 import pytest
@@ -172,15 +171,15 @@ INDEXES = ("APKINDEX.tar.gz", "Packages.gz", "Packages.xz", "mirror.list", "repo
 class FakeMirror:
     """Stands in for the session: every index it is asked for holds `size` packages of its own."""
 
-    def __init__(self, size: int = 1, unreachable: tuple[str, ...] = ()):
-        self.size, self.unreachable = size, unreachable
+    def __init__(self, size: int = 1, unreachable: tuple[str, ...] = (), missing: tuple[str, ...] = ()):
+        self.size, self.unreachable, self.missing = size, unreachable, missing
         self.requested: list[str] = []
 
     def get(self, url: str, **_kwargs) -> requests.Response:
         self.requested.append(url)
         response = requests.Response()
         response.url = url
-        response.status_code = 503 if url.endswith(self.unreachable) else 200
+        response.status_code = 503 if url.endswith(self.unreachable) else 404 if url.endswith(self.missing) else 200
         response.raw = io.BytesIO(self.content(url))
         return response
 
@@ -229,7 +228,7 @@ def run(monkeypatch, tmp_path):
     def run(mirror: FakeMirror, distro: str, version: str, *options: str):
         monkeypatch.setattr(generate, "SESSION", mirror)
         monkeypatch.setattr(generate, "UNREADABLE_PACKAGES", [])
-        monkeypatch.setattr(generate, "SOURCE_LICENSES", {}, raising=False)
+        monkeypatch.setattr(generate, "copyright_service_back_at", 0.0)
         output = tmp_path / "out" / f"{distro}-{version}.json.gz"
         output.parent.mkdir(exist_ok=True)
         argv = ["generate.py", "--distro", distro, "--version", version, "--output", str(output), *options]
@@ -302,9 +301,9 @@ def test_a_person_can_allow_a_smaller_database_but_not_an_empty_one(run, last_pu
 
 @pytest.mark.parametrize("size, written", [(200, True), (100, False)])
 def test_packages_lost_to_failed_downloads_are_counted(run, size, written):
-    # Neither copy of the copyright file of one package in each index can be
-    # had: half a percent of the packages, or one percent.
-    mirror = FakeMirror(size=size, unreachable=("-7_1/copyright", "-7_1_amd64.deb"))
+    # The copyright file of one package in each index is not published and its
+    # .deb cannot be had: half a percent of the packages, or one percent.
+    mirror = FakeMirror(size=size, missing=("-7_1/copyright",), unreachable=("-7_1_amd64.deb",))
     packages = run(mirror, "ubuntu", "22.04")
     assert (packages is not None) == written
     if packages:
@@ -351,48 +350,125 @@ def test_packages_lost_to_failed_downloads_are_counted(run, size, written):
 def test_the_copyright_file_is_looked_up_by_source(monkeypatch, distro, package, version, source, filename, expected):
     mirror = FakeMirror()
     monkeypatch.setattr(generate, "SESSION", mirror)
-    monkeypatch.setattr(generate, "SOURCE_LICENSES", {}, raising=False)
     stanza = {"Package": package, "Version": version, "Filename": filename} | ({"Source": source} if source else {})
-    process = generate.process_ubuntu_package if distro == "ubuntu" else generate.process_debian_package
-
-    # The version of the binary is still what the package is listed under.
-    found = process(stanza, "12", "bookworm")
-    assert (found.name, found.version, found.spdx) == (package, version, "MIT")
+    assert generate.find_source_license([stanza], "https://archive.example/", distro) == "MIT"
     host = {"ubuntu": "changelogs.ubuntu.com", "debian": "metadata.ftp-master.debian.org"}[distro]
     assert mirror.requested == [f"https://{host}/changelogs/{expected}"]
 
 
-def test_a_source_is_read_once_for_all_its_packages(monkeypatch):
-    class SlowMirror(FakeMirror):
-        def get(self, url, **kwargs):
-            time.sleep(0.05)
-            return super().get(url, **kwargs)
+class OneSource(FakeMirror):
+    """Every package is built from the same source, and is listed under a version of its own."""
 
-    mirror = SlowMirror()
-    monkeypatch.setattr(generate, "SESSION", mirror)
-    monkeypatch.setattr(generate, "SOURCE_LICENSES", {}, raising=False)
-    stanzas = [
-        {"Package": f"lib{n}", "Version": "2", "Source": "lib (1)", "Filename": f"pool/main/l/lib/lib{n}_2_amd64.deb"}
-        for n in range(20)
+    def content(self, url: str) -> bytes:
+        if "/Packages." not in url:
+            return super().content(url)
+        index = "".join(
+            f"Package: lib{len(self.requested)}-{n}\nVersion: 2+b1\nSource: lib (1:1)\n"
+            f"Filename: pool/main/l/lib/lib{len(self.requested)}-{n}_2+b1_amd64.deb\n\n"
+            for n in range(self.size)
+        ).encode()
+        return gzip.compress(index)
+
+
+def test_a_source_is_read_once_for_all_its_packages(run):
+    mirror = OneSource(size=20)
+    packages = run(mirror, "debian", "12")
+    assert len(packages) == len(mirror.indexes()) * 20
+    assert {(p["version"], p["spdx"]) for p in packages.values()} == {("2+b1", "MIT")}
+    assert [url for url in mirror.requested if url not in mirror.indexes()] == [
+        "https://metadata.ftp-master.debian.org/changelogs/main/l/lib/lib_1_copyright"
     ]
-    with ThreadPoolExecutor(5) as pool:
-        found = list(pool.map(lambda s: generate.process_debian_package(s, "12", "bookworm"), stanzas))
-    assert [p.spdx for p in found] == ["MIT"] * 20
-    assert len(mirror.requested) == 1
 
 
-def test_the_deb_is_read_when_its_source_has_no_published_copyright_file(monkeypatch):
-    monkeypatch.setattr(generate, "SESSION", FakeMirror(unreachable=("_copyright",)))
-    monkeypatch.setattr(generate, "SOURCE_LICENSES", {}, raising=False)
-    monkeypatch.setattr(subprocess, "run", fake_deb_tools)
-    stanza = {"Package": "lib1", "Version": "2", "Source": "lib (1)", "Filename": "pool/main/l/lib/lib1_2_amd64.deb"}
-    assert generate.process_debian_package(stanza, "12", "bookworm").spdx == "MIT"
+SIBLINGS = [
+    {
+        "Package": f"lib{n}", "Version": "2", "Source": "lib (1)", "Size": str(size),
+        "Filename": f"pool/main/l/lib/lib{n}_2_amd64.deb",
+    }
+    for n, size in enumerate((3000, 200, 100))
+]
+OTHER = {"Package": "other", "Version": "1", "Filename": "pool/main/o/other/other_1_amd64.deb"}
 
 
-def fake_deb_tools(command, cwd, **_kwargs):
-    """`ar x`, then `tar` printing the copyright file of the package."""
-    if command[0] == "ar":
-        (Path(cwd) / "data.tar.xz").touch()
-        return subprocess.CompletedProcess(command, 0)
-    assert command[-1] == "./usr/share/doc/lib1/copyright"
-    return subprocess.CompletedProcess(command, 0, stdout=COPYRIGHT.encode())
+@pytest.fixture
+def license_of(monkeypatch):
+    """Look a source up in a mirror where only the packages named in `holders` hold the copyright file."""
+    clock = SimpleNamespace(now=100.0)
+    clock.monotonic = lambda: clock.now
+    clock.sleep = lambda seconds: setattr(clock, "now", clock.now + seconds)
+    monkeypatch.setattr(generate, "time", clock)
+    monkeypatch.setattr(generate, "copyright_service_back_at", 0.0)
+    monkeypatch.setattr(generate, "UNREADABLE_PACKAGES", [])
+
+    def license_of(mirror, packages, holders=("lib0", "lib1")):
+        monkeypatch.setattr(generate, "SESSION", mirror)
+        monkeypatch.setattr(subprocess, "run", fake_deb_tools(holders))
+        mirror.requested.clear()
+        found = generate.find_source_license(packages, "https://archive.example/", "ubuntu")
+        return found, [url.rpartition("/")[2] for url in mirror.requested]
+
+    return license_of
+
+
+class Limited(FakeMirror):
+    """Turns copyright requests away until `back_at`, as changelogs.ubuntu.com does after 40 of them."""
+
+    back_at = 110.0
+
+    def get(self, url, **kwargs):
+        response = super().get(url, **kwargs)
+        if url.endswith("/copyright") and generate.time.monotonic() < self.back_at:
+            response.status_code = 429
+        return response
+
+
+def test_the_smallest_deb_that_has_the_file_speaks_for_its_source(license_of):
+    found, asked = license_of(FakeMirror(missing=("/copyright",)), SIBLINGS)
+    # lib2 is the smallest, and only links to the documentation of another.
+    assert (found, asked) == ("MIT", ["copyright", "lib2_2_amd64.deb", "lib1_2_amd64.deb"])
+    # Without a file anywhere there is no license, and nothing went wrong.
+    assert license_of(FakeMirror(missing=("/copyright",)), SIBLINGS, holders=())[0] is None
+    assert generate.UNREADABLE_PACKAGES == []
+
+
+def test_a_limited_copyright_service_costs_no_license(license_of):
+    mirror = Limited()
+    assert license_of(mirror, SIBLINGS) == ("MIT", ["copyright", "lib2_2_amd64.deb", "lib1_2_amd64.deb"])
+    # It is left alone for a while, and asked again after that.
+    assert license_of(mirror, [OTHER], holders=("other",)) == ("MIT", ["other_1_amd64.deb"])
+    generate.time.sleep(generate.COPYRIGHT_SERVICE_PAUSE)
+    assert license_of(mirror, [OTHER]) == ("MIT", ["copyright"])
+    assert generate.UNREADABLE_PACKAGES == []
+
+
+def test_a_file_that_only_a_limited_service_has_is_waited_for(license_of):
+    mirror = Limited()
+    debs = [f"lib{n}_2_amd64.deb" for n in (2, 1, 0)]
+    assert license_of(mirror, SIBLINGS, holders=()) == ("MIT", ["copyright", *debs, "copyright"])
+    assert generate.UNREADABLE_PACKAGES == []
+
+    mirror.back_at = float("inf")
+    assert license_of(mirror, SIBLINGS, holders=())[0] is None
+    assert generate.UNREADABLE_PACKAGES == ["lib0", "lib1", "lib2"]
+
+
+def test_a_deb_that_cannot_be_had_counts_only_if_no_other_has_the_file(license_of):
+    broken = FakeMirror(missing=("/copyright",), unreachable=("lib1_2_amd64.deb",))
+    assert license_of(broken, SIBLINGS)[0] == "MIT"
+    assert generate.UNREADABLE_PACKAGES == []
+    assert license_of(broken, SIBLINGS, holders=("lib1",))[0] is None
+    assert generate.UNREADABLE_PACKAGES == ["lib0", "lib1", "lib2"]
+
+
+def fake_deb_tools(holders):
+    """`ar x`, then `tar` printing the copyright file of the package if it is one of `holders`."""
+
+    def run(command, cwd, **_kwargs):
+        if command[0] == "ar":
+            (Path(cwd) / "data.tar.xz").touch()
+            return subprocess.CompletedProcess(command, 0)
+        package = command[-1].removeprefix("./usr/share/doc/").removesuffix("/copyright")
+        found = package in holders
+        return subprocess.CompletedProcess(command, 0 if found else 2, stdout=COPYRIGHT.encode() if found else b"")
+
+    return run

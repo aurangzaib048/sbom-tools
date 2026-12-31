@@ -40,10 +40,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional, Tuple
 from urllib.parse import urljoin
@@ -79,6 +80,11 @@ SESSION.mount(
 # waiting for each while one is down would take longer than the job may run.
 for host in ("https://changelogs.ubuntu.com/", "https://metadata.ftp-master.debian.org/"):
     SESSION.mount(host, HTTPAdapter())
+# So one that does not answer is left alone for this many seconds, and the
+# fallback serves meanwhile. changelogs.ubuntu.com turns a client away after 40
+# requests, for just under half a minute, and does not say for how long.
+COPYRIGHT_SERVICE_PAUSE = 30
+copyright_service_back_at = 0.0
 
 # Timeouts
 DEFAULT_TIMEOUT = 30
@@ -95,11 +101,11 @@ MAX_UNREADABLE_SHARE = 0.01
 
 
 class SourceError(RuntimeError):
-    """A package index could not be read, so the database would lack its packages."""
+    """A package index or a copyright file could not be read, which is not the same as there being none."""
 
 
-# Packages left out because downloading them failed, as opposed to those that
-# declare no license. Appended to from the worker threads.
+# Packages left out because their copyright file could not be read, as opposed to
+# those that declare no license. Appended to from the worker threads.
 UNREADABLE_PACKAGES: list[str] = []
 
 
@@ -595,43 +601,81 @@ def source_copyright_url(pkg_info: Dict[str, str], distro: str) -> str:
     )
 
 
-def fetch_copyright_http(url: str) -> Optional[str]:
-    """Fetch a published copyright file, or None when there is none to be had."""
+def fetch_copyright_http(url: str, wait: bool = False) -> Optional[str]:
+    """Fetch a published copyright file, or None when there is none.
+
+    Raises SourceError when the service did not say. It does so at once during
+    the pause that follows, or with `wait` asks when the pause is over.
+    """
+    global copyright_service_back_at
+    pause = copyright_service_back_at - time.monotonic()
+    if pause > 0:
+        if not wait:
+            raise SourceError(f"Did not ask for {url} during a pause")
+        time.sleep(pause)
     try:
         response = SESSION.get(url, timeout=DEFAULT_TIMEOUT)
-        if response.status_code == 200:
-            return response.text
-    except Exception:
-        pass
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.text
+    except requests.RequestException as e:
+        copyright_service_back_at = time.monotonic() + COPYRIGHT_SERVICE_PAUSE
+        raise SourceError(f"Failed to fetch {url}: {e}") from e
 
+
+def by_source(packages: list[Dict[str, str]], distro: str) -> list[list[Dict[str, str]]]:
+    """The packages, grouped by the source they were built from."""
+    groups: Dict[str, list[Dict[str, str]]] = {}
+    for pkg_info in packages:
+        if pkg_info.get("Version") and pkg_info.get("Filename"):
+            groups.setdefault(source_copyright_url(pkg_info, distro), []).append(pkg_info)
+    return list(groups.values())
+
+
+def find_source_license(packages: list[Dict[str, str]], archive_base: str, distro: str) -> Optional[str]:
+    """License of the packages built from one source, which share a copyright file.
+
+    That file is the one the distro publishes, or else the one in the smallest
+    .deb that has it: some only link to the documentation of another. In the
+    databases of Debian 12 and Ubuntu 24.04 no source had two licenses.
+    """
+    url = source_copyright_url(packages[0], distro)
+    text, asked, unreadable = None, True, False
+    try:
+        text = fetch_copyright_http(url)
+    except SourceError as e:
+        logger.debug(e)
+        asked = False
+
+    if not text:
+        for pkg_info in sorted(packages, key=lambda p: int(p.get("Size", 0))):
+            try:
+                text = download_and_extract_deb(pkg_info["Filename"], pkg_info["Package"], archive_base)
+            except SourceError as e:
+                logger.warning(e)
+                unreadable = True
+            if text:
+                break
+
+    # Nobody else has the file. Rare enough to wait for: 22 of the 38367
+    # sources of Ubuntu 24.04.
+    if not text and not asked and not unreadable:
+        try:
+            text = fetch_copyright_http(url, wait=True)
+        except SourceError as e:
+            logger.warning(e)
+            unreadable = True
+
+    if text:
+        return extract_dep5_license(text)
+    if unreadable:
+        UNREADABLE_PACKAGES.extend(p["Package"] for p in packages)
     return None
 
 
-# License per published copyright file: "" when the file names none that is
-# valid, None when there is no file. The lock has the packages of one source,
-# which are processed side by side, wait for one download instead of each
-# making its own.
-SOURCE_LICENSES: Dict[str, Optional[str]] = {}
-SOURCE_LICENSE_LOCKS: Dict[str, threading.Lock] = {}
-
-
-def find_deb_license(pkg_info: Dict[str, str], archive_base: str, distro: str) -> Optional[str]:
-    """License of a package, from its source's copyright file or else its .deb."""
-    url = source_copyright_url(pkg_info, distro)
-    with SOURCE_LICENSE_LOCKS.setdefault(url, threading.Lock()):
-        if url not in SOURCE_LICENSES:
-            text = fetch_copyright_http(url)
-            SOURCE_LICENSES[url] = (extract_dep5_license(text) or "") if text else None
-    license_expression = SOURCE_LICENSES[url]
-    if license_expression is not None:
-        return license_expression or None
-
-    text = download_and_extract_deb(pkg_info["Filename"], pkg_info["Package"], archive_base)
-    return extract_dep5_license(text) if text else None
-
-
 def download_and_extract_deb(filename: str, package_name: str, archive_base: str) -> Optional[str]:
-    """Get the copyright file out of a .deb. Only that file is extracted."""
+    """Get the copyright file out of a .deb, or None if it has none. Only that file is extracted."""
     url = urljoin(archive_base, filename)
     base_name = package_name.split(":")[0]
 
@@ -678,8 +722,7 @@ def download_and_extract_deb(filename: str, package_name: str, archive_base: str
                     pass
 
     except Exception as e:
-        logger.warning(f"Failed to extract copyright from {package_name}: {e}")
-        UNREADABLE_PACKAGES.append(package_name)
+        raise SourceError(f"Failed to extract copyright from {package_name}: {e}") from e
 
     return None
 
@@ -700,6 +743,7 @@ def process_ubuntu_package(
     pkg_info: Dict[str, str],
     distro_version: str,
     codename: str,
+    spdx: Optional[str],
 ) -> Optional[PackageMetadata]:
     """Process a single Ubuntu package and extract all metadata."""
     name = pkg_info.get("Package")
@@ -708,11 +752,6 @@ def process_ubuntu_package(
 
     if not name or not version:
         return None
-
-    # Extract license from copyright file
-    spdx = None
-    if filename:
-        spdx = find_deb_license(pkg_info, UBUNTU_ARCHIVE_BASE, "ubuntu")
 
     # We still require a valid license for inclusion
     if not spdx:
@@ -800,6 +839,7 @@ def process_debian_package(
     pkg_info: Dict[str, str],
     distro_version: str,
     codename: str,
+    spdx: Optional[str],
 ) -> Optional[PackageMetadata]:
     """Process a single Debian package and extract all metadata."""
     name = pkg_info.get("Package")
@@ -808,11 +848,6 @@ def process_debian_package(
 
     if not name or not version:
         return None
-
-    # Extract license from copyright file
-    spdx = None
-    if filename:
-        spdx = find_deb_license(pkg_info, DEBIAN_ARCHIVE_BASE, "debian")
 
     # We still require a valid license for inclusion
     if not spdx:
@@ -1332,9 +1367,9 @@ def generate_ubuntu_db(
     max_workers = int(os.environ.get("SBOMIFY_LICENSE_DB_WORKERS", "5"))
     logger.info(f"Using {max_workers} parallel workers")
 
-    def process_one(pkg_info: Dict[str, str]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    def process_one(pkg_info: Dict[str, str], spdx: Optional[str]) -> Optional[Tuple[str, Dict[str, Any]]]:
         """Process a single package and return (purl, data) or None."""
-        result = process_ubuntu_package(pkg_info, distro_version, codename)
+        result = process_ubuntu_package(pkg_info, distro_version, codename, spdx)
         if result:
             return (
                 result.purl,
@@ -1355,12 +1390,16 @@ def generate_ubuntu_db(
             )
         return None
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(process_one, pkg): pkg for pkg in all_packages}
+    def process_source(siblings: list[Dict[str, str]]) -> list[Optional[Tuple[str, Dict[str, Any]]]]:
+        """Process the packages of one source."""
+        spdx = find_source_license(siblings, UBUNTU_ARCHIVE_BASE, "ubuntu")
+        return [process_one(pkg_info, spdx) for pkg_info in siblings]
 
-        for future in as_completed(futures):
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(process_source, siblings) for siblings in by_source(all_packages, "ubuntu")]
+
+        for result in chain.from_iterable(future.result() for future in as_completed(futures)):
             processed += 1
-            result = future.result()
             if result:
                 purl, data = result
                 packages[purl] = data
@@ -1442,9 +1481,9 @@ def generate_debian_db(
     max_workers = int(os.environ.get("SBOMIFY_LICENSE_DB_WORKERS", "5"))
     logger.info(f"Using {max_workers} parallel workers")
 
-    def process_one(pkg_info: Dict[str, str]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    def process_one(pkg_info: Dict[str, str], spdx: Optional[str]) -> Optional[Tuple[str, Dict[str, Any]]]:
         """Process a single package and return (purl, data) or None."""
-        result = process_debian_package(pkg_info, distro_version, codename)
+        result = process_debian_package(pkg_info, distro_version, codename, spdx)
         if result:
             return (
                 result.purl,
@@ -1465,12 +1504,16 @@ def generate_debian_db(
             )
         return None
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(process_one, pkg): pkg for pkg in all_packages}
+    def process_source(siblings: list[Dict[str, str]]) -> list[Optional[Tuple[str, Dict[str, Any]]]]:
+        """Process the packages of one source."""
+        spdx = find_source_license(siblings, DEBIAN_ARCHIVE_BASE, "debian")
+        return [process_one(pkg_info, spdx) for pkg_info in siblings]
 
-        for future in as_completed(futures):
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(process_source, siblings) for siblings in by_source(all_packages, "debian")]
+
+        for result in chain.from_iterable(future.result() for future in as_completed(futures)):
             processed += 1
-            result = future.result()
             if result:
                 purl, data = result
                 packages[purl] = data
