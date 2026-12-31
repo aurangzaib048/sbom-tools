@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -102,6 +103,25 @@ def test_build_publishes_reviewed_commits_only(commits, event, ref, commit, publ
         GITHUB_SHA=commits[commit],
     )
     assert accepted is published
+
+
+@pytest.mark.parametrize("event, ref, tag, group", [
+    ("push", "refs/heads/master", None, "build-rolling"),
+    ("workflow_dispatch", "refs/heads/master", None, "build-rolling"),
+    ("release", "refs/tags/v1", "v1", "build-v1"),
+    ("workflow_dispatch", "refs/heads/feature", None, "build-refs/heads/feature"),
+    ("workflow_dispatch", "refs/tags/v1", None, "build-refs/tags/v1"),
+])
+def test_only_builds_that_publish_to_the_same_release_queue_together(event, ref, tag, group):
+    """A run that waits is dropped for a newer one of its group."""
+    github = SimpleNamespace(
+        event_name=event, ref=ref, event=SimpleNamespace(release=SimpleNamespace(tag_name=tag))
+    )
+    template = yaml.safe_load((WORKFLOWS / "build.yml").read_text())["concurrency"]["group"]
+    prefix, expression = template.removesuffix("}}").split("${{")
+    # On strings these two operators mean the same in both languages.
+    python = expression.replace("&&", "and").replace("||", "or").strip()
+    assert prefix + eval(python, {"github": github}) == group
 
 
 def test_every_build_job_that_can_publish_waits_for_the_guard():

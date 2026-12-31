@@ -32,15 +32,20 @@ on:
 permissions:
   contents: read
 
-# One publish to a given release at a time. Every run that is not a release
-# writes the same rolling assets, and each bundle goes up as an archive plus its
-# attestation in two separate uploads. Overlapping runs interleave those, so the
+# One publish to a given release at a time. Every run on master writes the same
+# rolling assets, and each bundle goes up as an archive plus its attestation in
+# two separate uploads. Overlapping runs interleave those, so the
 # rolling release can end up serving one build's archive next to another build's
 # attestation, and every consumer then refuses the bundle because the digests do
 # not match. Queue rather than cancel: a run cancelled between its two uploads
 # leaves exactly that mismatch behind.
+#
+# A run on any other ref publishes nothing and queues by itself: a group holds
+# one waiting run, and a newer one takes the place of the build of master.
 concurrency:
-  group: build-${{ github.event_name == 'release' && github.event.release.tag_name || 'rolling' }}
+  group: >-
+    build-${{ github.event_name == 'release' && github.event.release.tag_name
+    || github.ref == 'refs/heads/master' && 'rolling' || github.ref }}
   cancel-in-progress: false
 
 jobs:
