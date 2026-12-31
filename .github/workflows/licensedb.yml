@@ -8,7 +8,8 @@
 #
 #   push to master   the "rolling" pre-release, when licensedb/ changed
 #   published tag    that release's assets
-#   dispatch         whichever tag is named, rolling by default
+#   dispatch         whichever tag is named, rolling by default. Start it on
+#                    master: on a tag it can only serve the release of that tag
 #
 # Only a change to licensedb/ rebuilds rolling. The Ubuntu and Debian
 # databases take hours, and a syft bump has no bearing on them.
@@ -98,6 +99,9 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           uv run --locked --project licensedb licensedb/matrix.py --distros "$DISTROS" --pretty
 
+      # Rolling is what master makes, as in build.yml: a run on another ref would
+      # replace it with the work of an older generator. A release can be served
+      # from master as well, for a database it lacks.
       - name: Resolve the release to upload to
         id: tag
         env:
@@ -110,6 +114,11 @@ jobs:
             workflow_dispatch) TAG="${INPUT_TAG:-rolling}" ;;
             *)                 TAG=rolling ;;
           esac
+          if [ "$EVENT" != "release" ] && [ "$GITHUB_REF" != "refs/heads/master" ] \
+            && { [ "$TAG" = "rolling" ] || [ "$GITHUB_REF" != "refs/tags/$TAG" ]; }; then
+            echo "::error::$GITHUB_REF cannot publish to $TAG; start this workflow on master" >&2
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Uploading to release: $TAG"
 

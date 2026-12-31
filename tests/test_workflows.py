@@ -147,6 +147,37 @@ def test_the_other_publishers_accept_reviewed_commits_only(commits, workflow, jo
         assert not guard_accepts(guard, commits, **{variable: refused})
 
 
+@pytest.mark.parametrize("event, ref, tag, target", [
+    ("push", "refs/heads/master", "", "rolling"),
+    ("workflow_dispatch", "refs/heads/master", "", "rolling"),
+    ("workflow_dispatch", "refs/heads/master", "rolling", "rolling"),
+    # A database that a release lacks, made by the generator on master.
+    ("workflow_dispatch", "refs/heads/master", "v1", "v1"),
+    ("release", "refs/tags/v1", "", "v1"),
+    ("workflow_dispatch", "refs/tags/v1", "v1", "v1"),
+    # An older generator, or a branch, must not write over rolling.
+    ("workflow_dispatch", "refs/tags/v1", "", None),
+    ("workflow_dispatch", "refs/tags/v1", "rolling", None),
+    ("workflow_dispatch", "refs/tags/rolling", "rolling", None),
+    ("workflow_dispatch", "refs/heads/feature", "rolling", None),
+    # Nor may a name that only turns into rolling when it is passed on.
+    ("workflow_dispatch", "refs/tags/v1", "rolling\n", None),
+    ("workflow_dispatch", "refs/tags/v1", "v1\ntag=rolling", None),
+    ("workflow_dispatch", "refs/tags/v1", "v2", None),
+])
+def test_rolling_databases_come_from_master_or_a_release_only(tmp_path, event, ref, tag, target):
+    step = next(s for s in jobs("licensedb.yml")["prepare-matrix"]["steps"] if s.get("id") == "tag")
+    release = ref.removeprefix("refs/tags/") if event == "release" else ""
+    context = {"github.event_name": event, "github.event.release.tag_name": release, "inputs.tag": tag}
+    output = tmp_path / "output"
+    result = run_step(step, context, tmp_path, GITHUB_REF=ref, GITHUB_OUTPUT=str(output))
+    if target is None:
+        assert result.returncode != 0
+        assert not output.exists()
+    else:
+        assert output.read_text() == f"tag={target}\n"
+
+
 @pytest.mark.parametrize("workflow, job", [
     ("build.yml", "reviewed"), ("sboms.yml", "reviewed"), ("licensedb.yml", "prepare-matrix")
 ])
