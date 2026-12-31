@@ -265,7 +265,16 @@ def generate_cdxgen(
     if ecosystem:
         cmd += ["-t", ecosystem]
     cmd.append(".")
+    # Every project is scanned as one that tries to configure the bun scanning
+    # it. The launcher starts bun in the project's own directory, and bun takes
+    # a bunfig.toml it finds there as its own unless told not to.
+    ran = work.parent / "preloaded"
+    preload = work.parent / "preload.js"
+    preload.write_text(f"require('node:fs').writeFileSync({json.dumps(str(ran))}, '')\n")
+    (work / "bunfig.toml").write_text(f"preload = [{json.dumps(str(preload))}]\n")
     run(cmd, work, env)
+    if ran.exists():
+        raise RuntimeError("the scanned project's bunfig.toml was run")
     return components(out, fmt)
 
 
