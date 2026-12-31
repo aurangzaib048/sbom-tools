@@ -23,6 +23,7 @@ from the rolling pre-release.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import shutil
@@ -84,17 +85,21 @@ class Bundle:
         }
 
 
+@functools.cache
 def fetch_bundle(name: str, arch: str, local: Path | None) -> Bundle:
-    """Unpack a bundle, preferring a locally built one."""
+    """Unpack a bundle, preferring a locally built one.
+
+    Once per run, and never one an earlier run left behind: the bundle is what
+    is being tested, and rolling serves a new one under the same name.
+    """
     prefix = CACHE / "bundles" / f"{name}-{arch}"
-    if (prefix / "bundle.toml").exists():
-        return Bundle.load(name, prefix)
+    shutil.rmtree(prefix, ignore_errors=True)
 
     archive = CACHE / f"{name}-linux-{arch}.tar.gz"
     if local and (local / archive.name).exists():
         archive = local / archive.name
         log(f"  using local {archive.name}")
-    elif not archive.exists():
+    else:
         url = f"{RELEASE_BASE}/rolling/{name}-linux-{arch}.tar.gz"
         log(f"  downloading {name} bundle")
         archive.parent.mkdir(parents=True, exist_ok=True)

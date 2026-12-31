@@ -11,8 +11,11 @@ rather than as it is described.
 
 from __future__ import annotations
 
+import io
 import os
 import subprocess
+import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -20,6 +23,10 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
+
+sys.path.insert(0, str(ROOT / "tests"))
+
+import integration  # noqa: E402
 
 
 def jobs(workflow: str) -> dict[str, dict]:
@@ -146,3 +153,39 @@ def test_cargo_cyclonedx_is_compiled_from_the_repository_lockfile():
     cargo = [c for c in commands if c.startswith("cargo ")]
     assert len(cargo) == 1
     assert cargo[0].startswith("cargo build ") and "--locked" in cargo[0].split()
+
+
+def test_integration_never_reuses_a_bundle_an_earlier_run_left(monkeypatch, tmp_path):
+    monkeypatch.setattr(integration, "CACHE", tmp_path / "cache")
+    integration.fetch_bundle.cache_clear()
+    unpacked = tmp_path / "cache" / "bundles" / "go-amd64"
+    unpacked.mkdir(parents=True)
+    (unpacked / "bundle.toml").write_text('[bundle]\nbin_dirs = ["stale"]\n')
+    (unpacked / "stale").write_text("")
+    (tmp_path / "cache" / "go-linux-amd64.tar.gz").write_text("stale")
+
+    published = io.BytesIO()
+    with tarfile.open(fileobj=published, mode="w:gz") as tar:
+        manifest = b'[bundle]\nbin_dirs = ["fresh"]\n'
+        entry = tarfile.TarInfo("bundle.toml")
+        entry.size = len(manifest)
+        tar.addfile(entry, io.BytesIO(manifest))
+    fetched = []
+
+    def download(url, timeout):
+        fetched.append(url)
+        return io.BytesIO(published.getvalue())
+
+    monkeypatch.setattr(integration.urllib.request, "urlopen", download)
+    # Twice, as two projects of one bundle do: one download serves the run.
+    for _ in range(2):
+        assert integration.fetch_bundle("go", "amd64", None).bin_dirs == ["fresh"]
+    assert fetched == [f"{integration.RELEASE_BASE}/rolling/go-linux-amd64.tar.gz"]
+    assert not (unpacked / "stale").exists()
+
+
+def test_the_integration_cache_holds_projects_only():
+    """A cached bundle would cost a gigabyte per run and never be used."""
+    steps = jobs("integration.yml")["integration"]["steps"]
+    cached = [s["with"]["path"] for s in steps if s.get("uses", "").startswith("actions/cache@")]
+    assert cached == ["~/.cache/sbom-tools-it/projects"]
