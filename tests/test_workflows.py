@@ -168,8 +168,10 @@ def test_sboms_describe_the_commit_the_guard_looked_at(commits):
 
     assert guard_output(guard, commits, TAG="v1", BUILT=commits["head"]) == f"sha={commits['released']}\n"
     assert guard_output(guard, commits, BUILT=commits["head"]) == f"sha={commits['head']}\n"
-    # A tag on an unreviewed commit, a branch, and nothing at all.
-    for tag in ("v2", "v3", "v4"):
+    # A tag on an unreviewed commit, a branch, nothing at all, and an older
+    # commit than the one whose release would be described.
+    git(repo, "tag", "v5", commits["head"])
+    for tag in ("v2", "v3", "v4", "v5~1"):
         assert not guard_accepts(guard, commits, TAG=tag, BUILT=commits["head"])
 
     for name in ("sources", "bundles"):
