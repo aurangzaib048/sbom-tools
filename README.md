@@ -160,6 +160,10 @@ backwards: the release is the thing the bump might break. It is a pre-release
 so it never displaces the real latest release, and it is not a supported
 download.
 
+Only commits that reached `master` are published: `rolling` from `master`
+itself, a release from a tag on a commit `master` contains. Any other run
+builds, and stops before it signs or uploads anything.
+
 Every binary ships next to its Sigstore bundle:
 
 ```
@@ -187,6 +191,11 @@ cosign aliases to `slsaprovenance1`.
 The bundle carries the subject digest inside the signed statement, so this
 checks a digest that was signed rather than one copied into a file by hand.
 That is why consumers pin no digest of their own.
+
+The expression above accepts any tag. A consumer that knows which release it
+fetched should name that one instead, with `--certificate-identity` and the
+identity ending in `@refs/tags/<tag>` for a release or `@refs/heads/master` for
+`rolling`.
 
 ## License databases
 

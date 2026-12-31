@@ -1,0 +1,99 @@
+"""Offline checks for the rules the workflows enforce before they publish.
+
+Run from the repository root:
+
+    uv run --project licensedb pytest tests
+
+GitHub runs a workflow, but the shell inside one runs anywhere. These take the
+steps out of the YAML and run them, so a guard is tested as it is written
+rather than as it is described.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOWS = ROOT / ".github" / "workflows"
+
+
+def jobs(workflow: str) -> dict[str, dict]:
+    return yaml.safe_load((WORKFLOWS / workflow).read_text())["jobs"]
+
+
+def needs(job: dict) -> list[str]:
+    wanted = job.get("needs", [])
+    return [wanted] if isinstance(wanted, str) else wanted
+
+
+def git(repo: Path, *args: str) -> str:
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    return subprocess.run(
+        ["git", *identity, *args], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+@pytest.fixture
+def commits(tmp_path: Path) -> dict[str, str]:
+    """A clone as actions/checkout leaves it: two commits on master, one off it."""
+    git(tmp_path, "init", "-q")
+    found = {}
+    for name in ("released", "head"):
+        git(tmp_path, "commit", "-q", "--allow-empty", "-m", name)
+        found[name] = git(tmp_path, "rev-parse", "HEAD")
+    git(tmp_path, "update-ref", "refs/remotes/origin/master", "HEAD")
+    git(tmp_path, "commit", "-q", "--allow-empty", "-m", "unreviewed")
+    return {**found, "unreviewed": git(tmp_path, "rev-parse", "HEAD"), "repo": str(tmp_path)}
+
+
+def guard_accepts(job: dict, commits: dict[str, str], **env: str) -> bool:
+    """Whether the guard's own shell, run the way Actions runs it, passes."""
+    script = next(s["run"] for s in job["steps"] if "--is-ancestor" in s.get("run", ""))
+    result = subprocess.run(
+        ["bash", "-e", "-c", script],
+        cwd=commits["repo"],
+        env={"PATH": os.environ["PATH"], **env},
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "event, ref, commit, published",
+    [
+        ("push", "refs/heads/master", "head", True),
+        # A run that waited in the queue while master moved on.
+        ("push", "refs/heads/master", "released", True),
+        ("workflow_dispatch", "refs/heads/master", "head", True),
+        ("release", "refs/tags/v1", "released", True),
+        ("release", "refs/tags/v1", "unreviewed", False),
+        ("workflow_dispatch", "refs/heads/feature", "unreviewed", False),
+        ("workflow_dispatch", "refs/tags/v1", "unreviewed", False),
+        # Reviewed, but an old build must not replace the current rolling one.
+        ("workflow_dispatch", "refs/tags/v1", "released", False),
+    ],
+)
+def test_build_publishes_reviewed_commits_only(commits, event, ref, commit, published):
+    accepted = guard_accepts(
+        jobs("build.yml")["reviewed"],
+        commits,
+        GITHUB_EVENT_NAME=event,
+        GITHUB_REF=ref,
+        GITHUB_SHA=commits[commit],
+    )
+    assert accepted is published
+
+
+def test_every_build_job_that_can_publish_waits_for_the_guard():
+    for name, job in jobs("build.yml").items():
+        if "write" in job.get("permissions", {}).values():
+            assert "reviewed" in needs(job), f"{name} can publish without the guard"
+            # always() runs a job whatever its needs did, so it has to ask.
+            if "always()" in job.get("if", ""):
+                assert "needs.reviewed.result == 'success'" in job["if"], name
