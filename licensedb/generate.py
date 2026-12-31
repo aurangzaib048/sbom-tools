@@ -1633,6 +1633,11 @@ def main() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
+    # The normalizer builds its table of license names on first use, and the
+    # packages are processed by several threads. Two of them building it at once
+    # is an AttributeError somewhere in the middle, so it is built here.
+    validate_spdx_expression("MIT")
+
     output_path = args.output
     if not str(output_path).endswith(".gz"):
         output_path = Path(str(output_path) + ".gz")

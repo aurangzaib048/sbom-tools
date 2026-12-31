@@ -16,15 +16,18 @@ from __future__ import annotations
 
 import calendar
 import sys
+import threading
 from datetime import date
 from pathlib import Path
 
+import license_expression
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import generate  # noqa: E402
 import matrix  # noqa: E402
+from sbomify_action._enrichment import license_normalizer  # noqa: E402
 from sbomify_action._enrichment.lifecycle_data import DISTRO_LIFECYCLE  # noqa: E402
 
 
@@ -117,6 +120,34 @@ def test_matrix_covers_every_distro_the_generator_accepts():
 )
 def test_purl_keys(purl, expected):
     assert purl == expected
+
+
+COPYRIGHT = """Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+
+Files: *
+Copyright: Example
+License: MIT
+"""
+
+
+def test_the_license_names_are_loaded_before_the_threads_start(monkeypatch, tmp_path):
+    built_in_main_thread = []
+
+    class Tokenizer(license_expression.AdvancedTokenizer):
+        def __init__(self):
+            built_in_main_thread.append(threading.current_thread() is threading.main_thread())
+            super().__init__()
+
+    monkeypatch.setattr(license_expression, "AdvancedTokenizer", Tokenizer)
+    monkeypatch.setattr(license_normalizer._spdx_licensing, "advanced_tokenizer", None)
+    packages = [{"Package": f"p{n}", "Version": "1", "Filename": f"pool/main/p/p/p{n}_1_amd64.deb"} for n in range(20)]
+    monkeypatch.setattr(generate, "fetch_ubuntu_packages", lambda codename, component, pocket: iter(packages))
+    monkeypatch.setattr(generate, "download_and_extract_deb", lambda *_: COPYRIGHT)
+    argv = ["generate.py", "--distro", "ubuntu", "--version", "24.04", "--output", str(tmp_path / "db.json.gz")]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    generate.main()
+    assert built_in_main_thread == [True]
 
 
 def test_parse_apkindex():
