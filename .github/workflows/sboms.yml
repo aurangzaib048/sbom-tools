@@ -109,11 +109,33 @@ env:
   PROD_PRODUCT_ID: raHPDyGlhgBJ
 
 jobs:
+  # The jobs below sign as this repository and upload as it, and they run a
+  # script from the commit that was built. A finished Build says nothing about
+  # which commit that was, so it has to be one that reached master.
+  reviewed:
+    name: Refuse to describe unreviewed code
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the history of master, and the tags
+      - env:
+          BUILT: ${{ github.event.workflow_run.head_sha || inputs.tag || github.sha }}
+        run: |
+          if ! git merge-base --is-ancestor "$BUILT" origin/master; then
+            echo "::error::$BUILT is not on master, so nothing is signed for it" >&2
+            exit 1
+          fi
+
   # ---------------------------------------------------------------------
   # What we build from.
   # ---------------------------------------------------------------------
   sources:
     name: source ${{ matrix.name }}
+    needs: reviewed
     if: >-
       github.event_name == 'workflow_dispatch'
       || github.event.workflow_run.conclusion == 'success'
@@ -268,6 +290,7 @@ jobs:
   # ---------------------------------------------------------------------
   bundles:
     name: bundle ${{ matrix.bundle }}
+    needs: reviewed
     if: >-
       github.event_name == 'workflow_dispatch'
       || github.event.workflow_run.conclusion == 'success'

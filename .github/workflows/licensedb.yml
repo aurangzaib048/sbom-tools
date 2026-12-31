@@ -63,6 +63,18 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the history of master, to look the commit up in
+
+      # The databases carry no signature, so what built them has to be code
+      # that reached master, whichever ref the run was started on.
+      - name: Refuse to publish from unreviewed code
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "::error::$GITHUB_SHA is not on master, so it is not published" >&2
+            exit 1
+          fi
+
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true

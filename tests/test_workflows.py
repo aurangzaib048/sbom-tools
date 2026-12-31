@@ -97,3 +97,27 @@ def test_every_build_job_that_can_publish_waits_for_the_guard():
             # always() runs a job whatever its needs did, so it has to ask.
             if "always()" in job.get("if", ""):
                 assert "needs.reviewed.result == 'success'" in job["if"], name
+
+
+@pytest.mark.parametrize("workflow, job, variable", [
+    ("sboms.yml", "reviewed", "BUILT"),
+    ("licensedb.yml", "prepare-matrix", "GITHUB_SHA"),
+])
+def test_the_other_publishers_accept_reviewed_commits_only(commits, workflow, job, variable):
+    guard = jobs(workflow)[job]
+    git(Path(commits["repo"]), "tag", "v1", commits["released"])
+    for reviewed in (commits["head"], commits["released"], "v1"):
+        assert guard_accepts(guard, commits, **{variable: reviewed})
+    # The last is a commit the clone does not have, as one from a fork is.
+    for refused in (commits["unreviewed"], "", "0" * 40):
+        assert not guard_accepts(guard, commits, **{variable: refused})
+
+
+@pytest.mark.parametrize("workflow, guard", [("sboms.yml", "reviewed"), ("licensedb.yml", "prepare-matrix")])
+def test_every_other_job_that_can_publish_waits_for_its_guard(workflow, guard):
+    writers = {n: j for n, j in jobs(workflow).items() if "write" in j.get("permissions", {}).values()}
+    assert writers
+    for name, job in writers.items():
+        assert guard in needs(job), f"{name} can publish without the guard"
+        # A status function would run the job although the guard refused.
+        assert "always()" not in job.get("if", "") and "cancelled()" not in job.get("if", ""), name
