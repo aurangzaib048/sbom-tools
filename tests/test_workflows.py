@@ -327,6 +327,16 @@ def test_a_tag_name_is_not_read_as_shell(tmp_path):
     assert asked[0].startswith(f"release download {tag} --repo ")
 
 
+@pytest.mark.parametrize("workflow", sorted(p.name for p in WORKFLOWS.glob("*.yml")))
+def test_no_script_is_written_around_a_value_from_outside(workflow):
+    """Actions pastes an expression into the text of a script. Only what this repository sets is."""
+    ours = ("matrix.", "steps.pin.outputs.", "steps.attest.outputs.bundle-path", "job.status")
+    for name, job in jobs(workflow).items():
+        for step in job["steps"]:
+            pasted = re.findall(r"\$\{\{\s*(.+?)\s*\}\}", step.get("run", ""), re.S)
+            assert [e for e in pasted if not re.fullmatch(r"[\w.-]+", e) or not e.startswith(ours)] == [], name
+
+
 def restores_a_cache(step: dict) -> bool:
     """Whether a step unpacks an Actions cache entry. The setup actions do by default."""
     action, options = step.get("uses", "").split("@")[0], step.get("with", {})

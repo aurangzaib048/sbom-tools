@@ -485,12 +485,8 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || 'rolling' }}
         run: |
-          if [ "${{ github.event_name }}" = "release" ]; then
-            TAG="${{ github.event.release.tag_name }}"
-          else
-            TAG="rolling"
-          fi
           gh release upload "$TAG" \
             "out/${{ matrix.bundle }}-linux-${{ matrix.arch }}.tar.gz" \
             "out/${{ matrix.bundle }}-linux-${{ matrix.arch }}.tar.gz.sigstore.json" --clobber
