@@ -327,6 +327,40 @@ def test_a_tag_name_is_not_read_as_shell(tmp_path):
     assert asked[0].startswith(f"release download {tag} --repo ")
 
 
+@pytest.mark.parametrize("change, passes", [
+    ({}, True),
+    ({"bin/tool": "exit 1"}, False),
+    ({"jdk/bin/java": "exit 1"}, False),
+    # The runner has a `cat`, but the bundle promised to bring one.
+    ({"bundle.toml": '[bundle]\nprovides = ["cat"]\nbin_dirs = ["bin"]\n'}, False),
+])
+def test_a_bundle_whose_tool_does_not_start_is_not_published(tmp_path, change, passes):
+    contents = {
+        "bundle.toml": '[bundle]\nprovides = ["jdk", "tool"]\nbin_dirs = ["bin", "jdk/bin"]\n'
+        '[env]\nJAVA_HOME = "{prefix}/jdk"\n',
+        "bin/tool": '[ "$1" = version ] && [ "$HOME" = / ]',
+        # Has no version, and nothing the bundle provides goes by its name.
+        "bin/helper": "exit 1",
+        "jdk/bin/java": '[ "$0" = "$JAVA_HOME/bin/java" ] && [ "$1" = --version ]',
+        **change,
+    }
+    (tmp_path / "out").mkdir()
+    with tarfile.open(tmp_path / "out" / "b-linux-amd64.tar.gz", "w:gz") as tar:
+        for name, text in contents.items():
+            data = (text if name == "bundle.toml" else f"#!/bin/sh\n{text}\n").encode()
+            entry = tarfile.TarInfo(name)
+            entry.size, entry.mode = len(data), 0o755
+            tar.addfile(entry, io.BytesIO(data))
+
+    steps = jobs("build.yml")["assemble"]["steps"]
+    names = [s.get("name") for s in steps]
+    check = names.index("Verify it runs unpacked, as a plain user")
+    assert check < names.index("Attest build provenance") < names.index("Publish")
+    context = {"matrix.bundle": "b", "matrix.arch": "amd64"}
+    result = run_step(steps[check], context, tmp_path, GITHUB_STEP_SUMMARY=str(tmp_path / "summary"))
+    assert (result.returncode == 0) is passes, result.stderr
+
+
 @pytest.mark.parametrize("workflow", sorted(p.name for p in WORKFLOWS.glob("*.yml")))
 def test_no_script_is_written_around_a_value_from_outside(workflow):
     """Actions pastes an expression into the text of a script. Only what this repository sets is."""

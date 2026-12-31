@@ -457,15 +457,40 @@ jobs:
         run: |
           PREFIX=$(mktemp -d)
           tar xzf "out/${{ matrix.bundle }}-linux-${{ matrix.arch }}.tar.gz" -C "$PREFIX"
-          test -f "$PREFIX/bundle.toml"
           # Both architectures now, because the runner matches the arch being
           # built. HOME=/ is unwritable, which is the case that broke the old
           # design: every tool must keep its caches inside the prefix.
-          for bin in "$PREFIX"/bin/*; do
-            env -i HOME=/ PATH="$PREFIX/bin:/usr/bin:/bin" "$bin" --version >/dev/null 2>&1 \
-              || env -i HOME=/ PATH="$PREFIX/bin:/usr/bin:/bin" "$bin" version >/dev/null 2>&1 \
-              || echo "note: $(basename "$bin") has no version flag"
-          done
+          #
+          # Everything the bundle says it provides has to start, and from the
+          # directories and with the environment the bundle names, as a
+          # consumer runs it. The runner has a java and a go of its own, which
+          # must not stand in for a missing one.
+          python3 - "$PREFIX" <<'EOF'
+          import shutil
+          import subprocess
+          import sys
+          import tomllib
+
+          prefix = sys.argv[1]
+          manifest = tomllib.load(open(f"{prefix}/bundle.toml", "rb"))
+          path = ":".join(f"{prefix}/{directory}" for directory in manifest["bundle"]["bin_dirs"])
+          env = {name: value.replace("{prefix}", prefix) for name, value in manifest.get("env", {}).items()}
+          env |= {"HOME": "/", "PATH": f"{path}:/usr/bin:/bin"}
+          # Where the command has another name, or no version to print.
+          commands = {
+              "jdk": ["java --version"],
+              "maven": ["mvn --version"],
+              "cargo-cyclonedx": ["cargo-cyclonedx cyclonedx --help"],
+          }
+          for name in manifest["bundle"]["provides"]:
+              for command in commands.get(name, [f"{name} --version", f"{name} version"]):
+                  tool, *arguments = command.split()
+                  found = shutil.which(tool, path=path)
+                  if found and subprocess.run([found, *arguments], cwd=prefix, env=env).returncode == 0:
+                      break
+              else:
+                  sys.exit(f"::error::{name} does not start from the unpacked bundle")
+          EOF
           sha256sum "out/${{ matrix.bundle }}-linux-${{ matrix.arch }}.tar.gz" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Attest build provenance
