@@ -214,6 +214,18 @@ the license normalizer and the distro lifecycle table -- and the generator
 imports both from the sbomify-action release pinned in `licensedb/uv.lock`
 rather than keeping copies that drift.
 
+A database replaces the one before it, so a bad day must not get that far. The
+job publishes nothing when a package index could not be read, when more than
+one package in a hundred was lost to failed downloads, or when the result holds
+less than 80% of the packages of the last published copy; what is on the
+release stays there. Run the failed job again once the mirror is back. When a
+database is right although it is that much smaller, dispatch the workflow for
+that distro and release with `allow_shrink`. That lifts the two limits on size;
+an index that cannot be read, and an empty result, are always refused.
+
+A refused database is missing from a new release rather than wrong in it, so
+check for red jobs after publishing one.
+
 ```console
 $ uv run --project licensedb licensedb/generate.py --distro alpine --version 3.20 --output alpine-3.20.json.gz
 $ uv run --project licensedb pytest licensedb
