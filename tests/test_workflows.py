@@ -137,3 +137,12 @@ def restores_a_cache(step: dict) -> bool:
 def test_nothing_published_is_built_from_a_restored_cache(workflow):
     restoring = [name for name, job in jobs(workflow).items() if any(map(restores_a_cache, job["steps"]))]
     assert not restoring
+
+
+def test_cargo_cyclonedx_is_compiled_from_the_repository_lockfile():
+    """`cargo install` reads the lockfile inside the crate and never ours."""
+    script = "\n".join(s.get("run", "") for s in jobs("build.yml")["build-rust"]["steps"])
+    commands = [" ".join(c.split()) for c in script.replace("\\\n", " ").splitlines()]
+    cargo = [c for c in commands if c.startswith("cargo ")]
+    assert len(cargo) == 1
+    assert cargo[0].startswith("cargo build ") and "--locked" in cargo[0].split()

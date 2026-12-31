@@ -369,31 +369,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
 
-      - name: Resolve the pinned version
-        id: pin
-        run: |
-          # `cargo install <crate>` resolves from crates.io and ignores the
-          # manifest in the working directory, so without an explicit
-          # --version this would build whatever is newest and quietly defeat
-          # the pin. Cargo.lock is the pin; read it.
-          VERSION=$(python3 -c "
-          import tomllib, pathlib
-          lock = tomllib.loads(pathlib.Path('Cargo.lock').read_text())
-          print(next(p['version'] for p in lock['package'] if p['name'] == 'cargo-cyclonedx'))
-          ")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
       - name: Build
         run: |
           mkdir -p dist
-          # --locked additionally builds the crate's own recorded dependency
-          # versions rather than re-resolving them.
+          # Built as a dependency of this repository, so Cargo.lock here
+          # decides every crate that is compiled in and its checksum.
+          # `cargo install` would use the lockfile packed inside the crate
+          # instead, and a security bump here would never reach the binary.
           # --target musl: statically linked, so the binary does not depend on
           # whatever libc happens to be in the container it is unpacked into.
-          cargo install cargo-cyclonedx \
-            --version "${{ steps.pin.outputs.version }}" --locked \
-            --target "${{ matrix.target }}" --root ./cargo-out
-          cp cargo-out/bin/cargo-cyclonedx "dist/cargo-cyclonedx-linux-${{ matrix.goarch }}"
+          cargo build --release --locked \
+            --package cargo-cyclonedx --bin cargo-cyclonedx \
+            --target "${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/cargo-cyclonedx" "dist/cargo-cyclonedx-linux-${{ matrix.goarch }}"
 
       - name: Smoke test
         run: |
