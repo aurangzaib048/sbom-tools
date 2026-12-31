@@ -143,9 +143,9 @@ populated `node_modules`, ready to run with nothing to install.
 
 URLs for the manifest-driven pins are templated on `{version}`, so a bump
 reaches the download. The digest beside it does **not** follow, which is why
-`scripts/check_digests.py` runs in CI — it downloads every pinned asset and
-says exactly which digest needs refreshing, rather than letting a release
-discover it. `--update` rewrites them.
+`scripts/check_digests.py` runs on every pull request: it downloads every
+pinned asset and says exactly which digest needs refreshing, rather than
+letting a release discover it. `--update` rewrites them.
 
 ## Releases
 
