@@ -17,7 +17,8 @@ which is why every project has a floor rather than just an exit code.
     python tests/integration.py [--bundle jvm] [--project maven] [--dir DIR]
 
 Bundles are taken from --dir if present (a local `out/`), otherwise downloaded
-from the rolling pre-release.
+from the release SBOM_TOOLS_RELEASE names, which is the rolling pre-release if
+it is not set.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PROJECTS = tomllib.loads((ROOT / "tests" / "projects.toml").read_text())["project"]
 RELEASE_BASE = "https://github.com/sbomify/sbom-tools/releases/download"
+RELEASE = os.environ.get("SBOM_TOOLS_RELEASE", "rolling")
 CACHE = Path(os.environ.get("SBOM_TOOLS_CACHE", Path.home() / ".cache" / "sbom-tools-it"))
 
 
@@ -100,7 +102,7 @@ def fetch_bundle(name: str, arch: str, local: Path | None) -> Bundle:
         archive = local / archive.name
         log(f"  using local {archive.name}")
     else:
-        url = f"{RELEASE_BASE}/rolling/{name}-linux-{arch}.tar.gz"
+        url = f"{RELEASE_BASE}/{RELEASE}/{name}-linux-{arch}.tar.gz"
         log(f"  downloading {name} bundle")
         archive.parent.mkdir(parents=True, exist_ok=True)
         with urllib.request.urlopen(url, timeout=600) as response:  # noqa: S310

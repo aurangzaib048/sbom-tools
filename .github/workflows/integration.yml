@@ -68,6 +68,10 @@ jobs:
 
       - name: Run
         if: github.event.inputs.bundle == '' || github.event.inputs.bundle == matrix.bundle
+        env:
+          # What the build published. A release is a build of its own, so it is
+          # not covered by the test of rolling.
+          SBOM_TOOLS_RELEASE: ${{ github.event.workflow_run.event == 'release' && github.event.workflow_run.head_branch || 'rolling' }}
         run: python tests/integration.py --bundle ${{ matrix.bundle }} --arch ${{ matrix.arch }}
 
       - name: Report

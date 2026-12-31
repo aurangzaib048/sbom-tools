@@ -396,7 +396,9 @@ def test_cargo_cyclonedx_is_compiled_from_the_repository_lockfile():
     assert cargo[0].startswith("cargo build ") and "--locked" in cargo[0].split()
 
 
-def test_integration_never_reuses_a_bundle_an_earlier_run_left(monkeypatch, tmp_path):
+@pytest.mark.parametrize("release", ["rolling", "v1"])
+def test_integration_never_reuses_a_bundle_an_earlier_run_left(monkeypatch, tmp_path, release):
+    monkeypatch.setattr(integration, "RELEASE", release)
     monkeypatch.setattr(integration, "CACHE", tmp_path / "cache")
     integration.fetch_bundle.cache_clear()
     unpacked = tmp_path / "cache" / "bundles" / "go-amd64"
@@ -421,7 +423,7 @@ def test_integration_never_reuses_a_bundle_an_earlier_run_left(monkeypatch, tmp_
     # Twice, as two projects of one bundle do: one download serves the run.
     for _ in range(2):
         assert integration.fetch_bundle("go", "amd64", None).bin_dirs == ["fresh"]
-    assert fetched == [f"{integration.RELEASE_BASE}/rolling/go-linux-amd64.tar.gz"]
+    assert fetched == [f"{integration.RELEASE_BASE}/{release}/go-linux-amd64.tar.gz"]
     assert not (unpacked / "stale").exists()
 
 
@@ -430,3 +432,14 @@ def test_the_integration_cache_holds_projects_only():
     steps = jobs("integration.yml")["integration"]["steps"]
     cached = [s["with"]["path"] for s in steps if s.get("uses", "").startswith("actions/cache@")]
     assert cached == ["~/.cache/sbom-tools-it/projects"]
+
+
+@pytest.mark.parametrize("event, branch, release", [
+    ("release", "v1", "v1"), ("push", "master", "rolling"), (None, None, "rolling"),
+])
+def test_integration_downloads_what_the_build_published(event, branch, release):
+    step = next(s for s in jobs("integration.yml")["integration"]["steps"] if s.get("name") == "Run")
+    run = SimpleNamespace(event=event, head_branch=branch)
+    expression = step["env"]["SBOM_TOOLS_RELEASE"].removeprefix("${{").removesuffix("}}")
+    python = expression.replace("&&", "and").replace("||", "or").strip()
+    assert eval(python, {"github": SimpleNamespace(event=SimpleNamespace(workflow_run=run))}) == release
