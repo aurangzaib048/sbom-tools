@@ -87,3 +87,42 @@ def test_a_zip_cannot_reach_a_sibling_with_a_longer_name(tmp_path):
         zf.writestr("../into-too/tool", "tool")
     with pytest.raises(SystemExit):
         assemble_bundle.safe_extract(tmp_path / "a.zip", tmp_path / "into")
+
+
+# Stands in for keytool: two roots in a file, listed the way keytool prints them.
+# The date is German unless the caller asks for English, as it is on such a machine.
+FAKE_KEYTOOL = """#!/bin/bash
+store="$(dirname "$0")/../lib/security/cacerts"
+case "$*" in
+  *-delete*) sed -i.bak "/^${@: -1} /d" "$store" ;;
+  *)
+    day="25.08.2016"
+    case "$*" in *-Duser.language=en*) day="Aug 25, 2016" ;; esac
+    while read -r alias fingerprint; do
+      echo "$alias, $day, trustedCertEntry, "
+      echo "Certificate fingerprint (SHA-256): $fingerprint"
+    done < "$store"
+    ;;
+esac
+"""
+
+
+@pytest.fixture
+def jdk(tmp_path: Path) -> Path:
+    for path, content in {"bin/keytool": FAKE_KEYTOOL, "lib/security/cacerts": "good AA:01\nbad BB:02\n"}.items():
+        (tmp_path / path).parent.mkdir(parents=True)
+        (tmp_path / path).write_text(content)
+    (tmp_path / "bin" / "keytool").chmod(0o755)
+    return tmp_path
+
+
+def test_a_distrusted_root_is_removed_whatever_the_locale(jdk):
+    assemble_bundle.remove_trusted_roots("jdk", jdk, ["bb:02", "CC:03"])
+    assert (jdk / "lib" / "security" / "cacerts").read_text() == "good AA:01\n"
+
+
+def test_a_keystore_nothing_was_read_from_stops_the_build(jdk):
+    keytool = jdk / "bin" / "keytool"
+    keytool.write_text(FAKE_KEYTOOL.replace("trustedCertEntry", "trusted"))
+    with pytest.raises(SystemExit):
+        assemble_bundle.remove_trusted_roots("jdk", jdk, ["BB:02"])

@@ -290,9 +290,15 @@ _TRUSTED_ENTRY = re.compile(r"^(.*), [^,]+, \d{4}, trustedCertEntry,\s*$")
 
 
 def _keystore_entries(keytool: Path, keystore: Path) -> dict[str, str]:
-    """Map each SHA-256 fingerprint in a JDK keystore to its alias."""
+    """Map each SHA-256 fingerprint in a JDK keystore to its alias.
+
+    In English, whatever the locale of the machine: keytool translates the date
+    and the labels this reads. A listing nothing was read from stops the build,
+    because no root would then be removed or be found left over.
+    """
     listing = subprocess.run(  # noqa: S603
-        [str(keytool), "-list", "-keystore", str(keystore), "-storepass", "changeit"],
+        [str(keytool), "-J-Duser.language=en", "-J-Duser.country=US",
+         "-list", "-keystore", str(keystore), "-storepass", "changeit"],
         check=True, capture_output=True, text=True,
     ).stdout
     entries: dict[str, str] = {}
@@ -303,6 +309,8 @@ def _keystore_entries(keytool: Path, keystore: Path) -> dict[str, str]:
         elif line.startswith("Certificate fingerprint (SHA-256): ") and alias:
             entries[line.split(": ", 1)[1].strip().upper()] = alias
             alias = ""
+    if not entries:
+        die(f"no trusted root could be read from the listing of {keystore}")
     return entries
 
 
