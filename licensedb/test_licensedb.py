@@ -19,9 +19,12 @@ import gzip
 import io
 import json
 import lzma
+import subprocess
 import sys
 import tarfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
@@ -136,7 +139,7 @@ License: MIT
 """
 
 
-def test_the_license_names_are_loaded_before_the_threads_start(monkeypatch, tmp_path):
+def test_the_license_names_are_loaded_before_the_threads_start(monkeypatch, run):
     built_in_main_thread = []
 
     class Tokenizer(license_expression.AdvancedTokenizer):
@@ -146,13 +149,8 @@ def test_the_license_names_are_loaded_before_the_threads_start(monkeypatch, tmp_
 
     monkeypatch.setattr(license_expression, "AdvancedTokenizer", Tokenizer)
     monkeypatch.setattr(license_normalizer._spdx_licensing, "advanced_tokenizer", None)
-    packages = [{"Package": f"p{n}", "Version": "1", "Filename": f"pool/main/p/p/p{n}_1_amd64.deb"} for n in range(20)]
-    monkeypatch.setattr(generate, "fetch_ubuntu_packages", lambda codename, component, pocket: iter(packages))
-    monkeypatch.setattr(generate, "download_and_extract_deb", lambda *_: COPYRIGHT)
-    argv = ["generate.py", "--distro", "ubuntu", "--version", "24.04", "--output", str(tmp_path / "db.json.gz")]
-    monkeypatch.setattr(sys, "argv", argv)
 
-    generate.main()
+    assert run(FakeMirror(size=20), "ubuntu", "24.04")
     assert built_in_main_thread == [True]
 
 
@@ -230,7 +228,8 @@ def run(monkeypatch, tmp_path):
 
     def run(mirror: FakeMirror, distro: str, version: str, *options: str):
         monkeypatch.setattr(generate, "SESSION", mirror)
-        monkeypatch.setattr(generate, "UNREADABLE_PACKAGES", [], raising=False)
+        monkeypatch.setattr(generate, "UNREADABLE_PACKAGES", [])
+        monkeypatch.setattr(generate, "SOURCE_LICENSES", {}, raising=False)
         output = tmp_path / "out" / f"{distro}-{version}.json.gz"
         output.parent.mkdir(exist_ok=True)
         argv = ["generate.py", "--distro", distro, "--version", version, "--output", str(output), *options]
@@ -310,3 +309,90 @@ def test_packages_lost_to_failed_downloads_are_counted(run, size, written):
     assert (packages is not None) == written
     if packages:
         assert len(packages) == len(mirror.indexes()) * (size - 1)
+
+
+# Stanzas as the two archives publish them. Each address was checked to answer,
+# and only the first is what the name of the .deb would have given.
+@pytest.mark.parametrize(
+    "distro, package, version, source, filename, expected",
+    [
+        (
+            "debian", "apt", "2.6.1", None,
+            "pool/main/a/apt/apt_2.6.1_amd64.deb",
+            "main/a/apt/apt_2.6.1_copyright",
+        ),
+        (  # rebuilt, so the binary has a version its source never had
+            "debian", "acpid", "1:2.0.33-2+b1", "acpid (1:2.0.33-2)",
+            "pool/main/a/acpid/acpid_2.0.33-2+b1_amd64.deb",
+            "main/a/acpid/acpid_2.0.33-2_copyright",
+        ),
+        (  # no version given, so the epoch comes with the binary's
+            "debian", "zlib1g", "1:1.2.13.dfsg-1", "zlib",
+            "pool/main/z/zlib/zlib1g_1.2.13.dfsg-1_amd64.deb",
+            "main/z/zlib/zlib_1.2.13.dfsg-1_copyright",
+        ),
+        (
+            "debian", "comerr-dev", "2.1-1.47.0-2+b2", "e2fsprogs (1.47.0-2)",
+            "pool/main/e/e2fsprogs/comerr-dev_2.1-1.47.0-2+b2_amd64.deb",
+            "main/e/e2fsprogs/e2fsprogs_1.47.0-2_copyright",
+        ),
+        (
+            "ubuntu", "cpp", "4:13.2.0-7ubuntu1", "gcc-defaults (1.214ubuntu1)",
+            "pool/main/g/gcc-defaults/cpp_13.2.0-7ubuntu1_amd64.deb",
+            "pool/main/g/gcc-defaults/gcc-defaults_1.214ubuntu1/copyright",
+        ),
+        (
+            "ubuntu", "libssl3t64", "3.0.13-0ubuntu3", "openssl",
+            "pool/main/o/openssl/libssl3t64_3.0.13-0ubuntu3_amd64.deb",
+            "pool/main/o/openssl/openssl_3.0.13-0ubuntu3/copyright",
+        ),
+    ],
+)
+def test_the_copyright_file_is_looked_up_by_source(monkeypatch, distro, package, version, source, filename, expected):
+    mirror = FakeMirror()
+    monkeypatch.setattr(generate, "SESSION", mirror)
+    monkeypatch.setattr(generate, "SOURCE_LICENSES", {}, raising=False)
+    stanza = {"Package": package, "Version": version, "Filename": filename} | ({"Source": source} if source else {})
+    process = generate.process_ubuntu_package if distro == "ubuntu" else generate.process_debian_package
+
+    # The version of the binary is still what the package is listed under.
+    found = process(stanza, "12", "bookworm")
+    assert (found.name, found.version, found.spdx) == (package, version, "MIT")
+    host = {"ubuntu": "changelogs.ubuntu.com", "debian": "metadata.ftp-master.debian.org"}[distro]
+    assert mirror.requested == [f"https://{host}/changelogs/{expected}"]
+
+
+def test_a_source_is_read_once_for_all_its_packages(monkeypatch):
+    class SlowMirror(FakeMirror):
+        def get(self, url, **kwargs):
+            time.sleep(0.05)
+            return super().get(url, **kwargs)
+
+    mirror = SlowMirror()
+    monkeypatch.setattr(generate, "SESSION", mirror)
+    monkeypatch.setattr(generate, "SOURCE_LICENSES", {}, raising=False)
+    stanzas = [
+        {"Package": f"lib{n}", "Version": "2", "Source": "lib (1)", "Filename": f"pool/main/l/lib/lib{n}_2_amd64.deb"}
+        for n in range(20)
+    ]
+    with ThreadPoolExecutor(5) as pool:
+        found = list(pool.map(lambda s: generate.process_debian_package(s, "12", "bookworm"), stanzas))
+    assert [p.spdx for p in found] == ["MIT"] * 20
+    assert len(mirror.requested) == 1
+
+
+def test_the_deb_is_read_when_its_source_has_no_published_copyright_file(monkeypatch):
+    monkeypatch.setattr(generate, "SESSION", FakeMirror(unreachable=("_copyright",)))
+    monkeypatch.setattr(generate, "SOURCE_LICENSES", {}, raising=False)
+    monkeypatch.setattr(subprocess, "run", fake_deb_tools)
+    stanza = {"Package": "lib1", "Version": "2", "Source": "lib (1)", "Filename": "pool/main/l/lib/lib1_2_amd64.deb"}
+    assert generate.process_debian_package(stanza, "12", "bookworm").spdx == "MIT"
+
+
+def fake_deb_tools(command, cwd, **_kwargs):
+    """`ar x`, then `tar` printing the copyright file of the package."""
+    if command[0] == "ar":
+        (Path(cwd) / "data.tar.xz").touch()
+        return subprocess.CompletedProcess(command, 0)
+    assert command[-1] == "./usr/share/doc/lib1/copyright"
+    return subprocess.CompletedProcess(command, 0, stdout=COPYRIGHT.encode())

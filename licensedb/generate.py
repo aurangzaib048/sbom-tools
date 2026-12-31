@@ -40,6 +40,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -564,38 +565,38 @@ def fetch_ubuntu_packages(
         raise SourceError(f"Failed to fetch {url}: {e}") from e
 
 
-def fetch_copyright_http(filename: str, distro: str = "ubuntu") -> Optional[str]:
-    """Fetch copyright file directly via HTTP (no .deb download needed).
+def deb_source(pkg_info: Dict[str, str]) -> Tuple[str, str]:
+    """Name and version of the source package a binary package was built from.
 
-    URL patterns:
-    - Ubuntu: https://changelogs.ubuntu.com/changelogs/{filename_without_arch}/copyright
-    - Debian: https://metadata.ftp-master.debian.org/changelogs/{section}/{prefix}/{src}/{src}_{ver}_copyright
+    The Source field is there only when either differs from the binary's own,
+    and gives a version only when that does: "gcc-defaults (1.214ubuntu1)". The
+    epoch is dropped, because no file name carries it.
     """
-    # filename is like: pool/main/a/apt/apt_2.4.11_amd64.deb
-    # We need: pool/main/a/apt/apt_2.4.11 (strip arch and .deb)
+    name, _, version = pkg_info.get("Source", "").partition(" ")
+    version = version.strip("() ") or pkg_info["Version"]
+    return name or pkg_info["Package"], version.partition(":")[2] or version
 
-    # Remove .deb extension and architecture suffix
-    base = filename.rsplit(".deb", 1)[0]  # pool/main/a/apt/apt_2.4.11_amd64
-    # Remove architecture (last underscore-separated part)
-    parts = base.rsplit("_", 1)
-    if len(parts) == 2:
-        base = parts[0]  # pool/main/a/apt/apt_2.4.11
 
+def source_copyright_url(pkg_info: Dict[str, str], distro: str) -> str:
+    """Where the distro publishes the copyright file of a package.
+
+    Both services file it under the source package, in the directory the pool
+    keeps the .deb in:
+    - Ubuntu: https://changelogs.ubuntu.com/changelogs/pool/main/a/apt/apt_2.4.11/copyright
+    - Debian: https://metadata.ftp-master.debian.org/changelogs/main/a/apt/apt_2.6.1_copyright
+    """
+    source, version = deb_source(pkg_info)
+    pool_dir = pkg_info["Filename"].rpartition("/")[0]
     if distro == "ubuntu":
-        url = f"https://changelogs.ubuntu.com/changelogs/{base}/copyright"
-    else:
-        # Debian uses a different format: section/prefix/source/source_version_copyright
-        # From pool/main/a/apt/apt_2.4.11 extract components
-        path_parts = base.split("/")
-        if len(path_parts) >= 4:
-            section = path_parts[1]  # main
-            prefix = path_parts[2]  # a
-            rest = "/".join(path_parts[3:])  # apt/apt_2.4.11
-            pkg_ver = rest.split("/")[-1]  # apt_2.4.11
-            url = f"https://metadata.ftp-master.debian.org/changelogs/{section}/{prefix}/{rest.split('/')[0]}/{pkg_ver}_copyright"
-        else:
-            return None
+        return f"https://changelogs.ubuntu.com/changelogs/{pool_dir}/{source}_{version}/copyright"
+    return (
+        f"https://metadata.ftp-master.debian.org/changelogs/{pool_dir.removeprefix('pool/')}/"
+        f"{source}_{version}_copyright"
+    )
 
+
+def fetch_copyright_http(url: str) -> Optional[str]:
+    """Fetch a published copyright file, or None when there is none to be had."""
     try:
         response = SESSION.get(url, timeout=DEFAULT_TIMEOUT)
         if response.status_code == 200:
@@ -606,19 +607,31 @@ def fetch_copyright_http(filename: str, distro: str = "ubuntu") -> Optional[str]
     return None
 
 
-def download_and_extract_deb(
-    filename: str, package_name: str, archive_base: str = UBUNTU_ARCHIVE_BASE, distro: str = "ubuntu"
-) -> Optional[str]:
-    """Get copyright file, trying HTTP first, then .deb extraction as fallback.
+# License per published copyright file: "" when the file names none that is
+# valid, None when there is no file. The lock has the packages of one source,
+# which are processed side by side, wait for one download instead of each
+# making its own.
+SOURCE_LICENSES: Dict[str, Optional[str]] = {}
+SOURCE_LICENSE_LOCKS: Dict[str, threading.Lock] = {}
 
-    The HTTP method uses zero disk space. Fallback extracts only the copyright file.
-    """
-    # Try HTTP first (fast, no disk usage)
-    copyright_text = fetch_copyright_http(filename, distro)
-    if copyright_text:
-        return copyright_text
 
-    # Fallback: download and extract from .deb
+def find_deb_license(pkg_info: Dict[str, str], archive_base: str, distro: str) -> Optional[str]:
+    """License of a package, from its source's copyright file or else its .deb."""
+    url = source_copyright_url(pkg_info, distro)
+    with SOURCE_LICENSE_LOCKS.setdefault(url, threading.Lock()):
+        if url not in SOURCE_LICENSES:
+            text = fetch_copyright_http(url)
+            SOURCE_LICENSES[url] = (extract_dep5_license(text) or "") if text else None
+    license_expression = SOURCE_LICENSES[url]
+    if license_expression is not None:
+        return license_expression or None
+
+    text = download_and_extract_deb(pkg_info["Filename"], pkg_info["Package"], archive_base)
+    return extract_dep5_license(text) if text else None
+
+
+def download_and_extract_deb(filename: str, package_name: str, archive_base: str) -> Optional[str]:
+    """Get the copyright file out of a .deb. Only that file is extracted."""
     url = urljoin(archive_base, filename)
     base_name = package_name.split(":")[0]
 
@@ -699,9 +712,7 @@ def process_ubuntu_package(
     # Extract license from copyright file
     spdx = None
     if filename:
-        copyright_text = download_and_extract_deb(filename, name)
-        if copyright_text:
-            spdx = extract_dep5_license(copyright_text)
+        spdx = find_deb_license(pkg_info, UBUNTU_ARCHIVE_BASE, "ubuntu")
 
     # We still require a valid license for inclusion
     if not spdx:
@@ -801,9 +812,7 @@ def process_debian_package(
     # Extract license from copyright file
     spdx = None
     if filename:
-        copyright_text = download_and_extract_deb(filename, name, DEBIAN_ARCHIVE_BASE, distro="debian")
-        if copyright_text:
-            spdx = extract_dep5_license(copyright_text)
+        spdx = find_deb_license(pkg_info, DEBIAN_ARCHIVE_BASE, "debian")
 
     # We still require a valid license for inclusion
     if not spdx:
