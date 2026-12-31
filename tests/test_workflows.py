@@ -39,9 +39,10 @@ def needs(job: dict) -> list[str]:
 
 
 def git(repo: Path, *args: str) -> str:
-    identity = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    settings = ("user.name=t", "user.email=t@example.com", "commit.gpgsign=false", "tag.gpgsign=false")
+    options = [option for setting in settings for option in ("-c", setting)]
     return subprocess.run(
-        ["git", *identity, *args], cwd=repo, check=True, capture_output=True, text=True
+        ["git", *options, *args], cwd=repo, check=True, capture_output=True, text=True
     ).stdout.strip()
 
 
@@ -58,17 +59,23 @@ def commits(tmp_path: Path) -> dict[str, str]:
     return {**found, "unreviewed": git(tmp_path, "rev-parse", "HEAD"), "repo": str(tmp_path)}
 
 
-def guard_accepts(job: dict, commits: dict[str, str], **env: str) -> bool:
-    """Whether the guard's own shell, run the way Actions runs it, passes."""
+def guard_output(job: dict, commits: dict[str, str], **env: str) -> str | None:
+    """What the guard's own shell, run the way Actions runs it, passes on. None if it refuses."""
     script = next(s["run"] for s in job["steps"] if "--is-ancestor" in s.get("run", ""))
+    output = Path(commits["repo"]) / ".git" / "github-output"
+    output.write_text("")
     result = subprocess.run(
         ["bash", "-e", "-c", script],
         cwd=commits["repo"],
-        env={"PATH": os.environ["PATH"], **env},
+        env={"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(output), **env},
         capture_output=True,
         text=True,
     )
-    return result.returncode == 0
+    return output.read_text() if result.returncode == 0 else None
+
+
+def guard_accepts(job: dict, commits: dict[str, str], **env: str) -> bool:
+    return guard_output(job, commits, **env) is not None
 
 
 @pytest.mark.parametrize(
@@ -112,8 +119,7 @@ def test_every_build_job_that_can_publish_waits_for_the_guard():
 ])
 def test_the_other_publishers_accept_reviewed_commits_only(commits, workflow, job, variable):
     guard = jobs(workflow)[job]
-    git(Path(commits["repo"]), "tag", "v1", commits["released"])
-    for reviewed in (commits["head"], commits["released"], "v1"):
+    for reviewed in (commits["head"], commits["released"]):
         assert guard_accepts(guard, commits, **{variable: reviewed})
     # The last is a commit the clone does not have, as one from a fork is.
     for refused in (commits["unreviewed"], "", "0" * 40):
@@ -128,6 +134,27 @@ def test_a_tag_cannot_stand_in_for_master(commits, workflow, job):
     git(Path(commits["repo"]), "tag", "origin/master", commits["unreviewed"])
     sha = {"GITHUB_SHA": commits["unreviewed"], "BUILT": commits["unreviewed"]}
     assert not guard_accepts(jobs(workflow)[job], commits, GITHUB_EVENT_NAME="release", **sha)
+
+
+def test_sboms_describe_the_commit_the_guard_looked_at(commits):
+    """A release tag is resolved once: a branch may have its name, and both can move."""
+    repo, guard = Path(commits["repo"]), jobs("sboms.yml")["reviewed"]
+    git(repo, "tag", "-a", "-m", "annotated, so not a commit itself", "v1", commits["released"])
+    git(repo, "update-ref", "refs/heads/v1", commits["unreviewed"])
+    git(repo, "update-ref", "refs/remotes/origin/v1", commits["unreviewed"])
+    git(repo, "tag", "v2", commits["unreviewed"])
+    git(repo, "update-ref", "refs/remotes/origin/v3", commits["head"])
+
+    assert guard_output(guard, commits, TAG="v1", BUILT=commits["head"]) == f"sha={commits['released']}\n"
+    assert guard_output(guard, commits, BUILT=commits["head"]) == f"sha={commits['head']}\n"
+    # A tag on an unreviewed commit, a branch, and nothing at all.
+    for tag in ("v2", "v3", "v4"):
+        assert not guard_accepts(guard, commits, TAG=tag, BUILT=commits["head"])
+
+    for name in ("sources", "bundles"):
+        steps = jobs("sboms.yml")[name]["steps"]
+        checkouts = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+        assert [s.get("with", {}).get("ref") for s in checkouts] == ["${{ needs.reviewed.outputs.sha }}"], name
 
 
 @pytest.mark.parametrize("workflow, guard", [("sboms.yml", "reviewed"), ("licensedb.yml", "prepare-matrix")])

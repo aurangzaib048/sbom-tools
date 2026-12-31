@@ -112,23 +112,35 @@ jobs:
   # The jobs below sign as this repository and upload as it, and they run a
   # script from the commit that was built. A finished Build says nothing about
   # which commit that was, so it has to be one that reached master.
+  #
+  # The commit is settled here, once, and the jobs below check out that commit
+  # rather than look a tag up again: a branch can have the same name, and either
+  # can move in between.
   reviewed:
     name: Refuse to describe unreviewed code
     if: >-
       github.event_name == 'workflow_dispatch'
       || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # the history of master, and the tags
-      - env:
-          BUILT: ${{ github.event.workflow_run.head_sha || inputs.tag || github.sha }}
+      - id: commit
+        env:
+          TAG: ${{ inputs.tag }}
+          BUILT: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
+          if [ -n "$TAG" ]; then
+            BUILT="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          fi
           if ! git merge-base --is-ancestor "$BUILT" refs/remotes/origin/master; then
             echo "::error::$BUILT is not on master, so nothing is signed for it" >&2
             exit 1
           fi
+          echo "sha=$BUILT" >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------
   # What we build from.
@@ -193,7 +205,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || inputs.tag || github.sha }}
+          ref: ${{ needs.reviewed.outputs.sha }}
 
       # workflow_run always runs the workflow from the default branch but
       # checks out the commit that was built, so the first run after adding a
@@ -313,6 +325,8 @@ jobs:
           - {bundle: php, prod_id: AMKIbLWTtZ07, staging_id: ZW3G2b8Gc3Ul}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.reviewed.outputs.sha }}
 
       - id: cfg
         env:
