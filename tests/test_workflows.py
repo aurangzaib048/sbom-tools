@@ -211,6 +211,23 @@ def test_sboms_describe_the_commit_the_guard_looked_at(commits):
         assert [s.get("with", {}).get("ref") for s in checkouts] == ["${{ needs.reviewed.outputs.sha }}"], name
 
 
+def test_only_a_version_is_described_in_production(commits):
+    """Any name goes to production, and the tags of the rolling releases are on master as well."""
+    guard = jobs("sboms.yml")["reviewed"]
+    names = {"v26.12.2": True, "tools-26.10.2": True, "rolling": False, "tools-rolling": False, "vendored": False}
+    for name, accepted in names.items():
+        git(Path(commits["repo"]), "tag", name, commits["head"])
+        # Typed in, or taken from the release that was built or the ref of the run.
+        for typed in ({"TAG": name}, {}):
+            assert guard_accepts(guard, commits, RELEASE=name, BUILT=commits["head"], **typed) is accepted, name
+
+    # That is the name the other jobs publish under.
+    looked_at = next(s for s in guard["steps"] if s.get("id") == "commit")["env"]["RELEASE"]
+    for name in ("sources", "bundles"):
+        cfg = next(s for s in jobs("sboms.yml")[name]["steps"] if s.get("id") == "cfg")
+        assert cfg["env"]["TAG"] == looked_at, name
+
+
 @pytest.mark.parametrize("workflow, guard", [("sboms.yml", "reviewed"), ("licensedb.yml", "prepare-matrix")])
 def test_every_other_job_that_can_publish_waits_for_its_guard(workflow, guard):
     writers = {n: j for n, j in jobs(workflow).items() if "write" in j.get("permissions", {}).values()}
