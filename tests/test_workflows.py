@@ -307,7 +307,7 @@ def test_a_published_bundle_is_verified_before_it_is_unpacked(tmp_path, tag, sig
     assert passed and unpacked
     for asset in ("go-linux-amd64.tar.gz", "syft-linux-amd64.tar.gz"):
         verified = (
-            f"attestation verify {asset} --repo o/r"
+            f"attestation verify {asset} --repo o/r --limit 1000"
             f" --cert-identity https://github.example/o/r/.github/workflows/build.yml@{signer}"
         )
         download = f"release download {tag or 'rolling'} --repo o/r --pattern {asset} --dir . --clobber"

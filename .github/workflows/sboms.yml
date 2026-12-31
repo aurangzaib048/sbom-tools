@@ -390,6 +390,10 @@ jobs:
       # gh finds the signature by the digest of the file it was given. The copy
       # on the release would not do for rolling, where a newer build can replace
       # the archive and its signature between two downloads.
+      #
+      # Every build of the same bytes adds a signature, and gh looks at the
+      # newest 30 only. A release needs its own, so it asks for as many as gh
+      # allows.
       - name: Unpack the published bundle and describe it with its own syft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -406,7 +410,7 @@ jobs:
           for ASSET in "$BUNDLE-linux-amd64.tar.gz" syft-linux-amd64.tar.gz; do
             gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" \
               --pattern "$ASSET" --dir . --clobber
-            gh attestation verify "$ASSET" --repo "$GITHUB_REPOSITORY" "$@"
+            gh attestation verify "$ASSET" --repo "$GITHUB_REPOSITORY" --limit 1000 "$@"
           done
           PREFIX="$PWD/unpacked"
           mkdir -p "$PREFIX" scanner
